@@ -32,7 +32,10 @@ import { refreshWebSearchExposure } from "./codex-web-run.ts";
 import { ExtensionConfigStore } from "./extension-config.ts";
 import { GitWatcher } from "./git.ts";
 import { configureHttpDispatcher, getProxyStatus } from "./http-proxy.ts";
-import { log } from "./log.ts";
+import { createLogger } from "./log.ts";
+
+const log = createLogger("registry");
+
 import { MagpieHost } from "./magpie-host.ts";
 import {
 	type ExtensionSessionHost,
@@ -478,18 +481,17 @@ export class SessionRegistry {
 		}
 	}
 
-	async updateProject(update: MethodParams<"projects.update">): Promise<void> {
-		const current = await this.listProjects();
-		const projects = current.filter((p) => p.cwd !== update.cwd);
-		const previous = current.find((p) => p.cwd === update.cwd);
-		const { alias: incomingAlias, ...patch } = update;
-		const next: ProjectPrefs = { ...previous, ...patch };
-		if (incomingAlias !== undefined) {
-			const alias = typeof incomingAlias === "string" ? incomingAlias.trim() : "";
-			if (alias) next.alias = alias;
-			else delete next.alias;
+	async updateProject(update: ProjectPrefs): Promise<void> {
+		const all = await this.listProjects();
+		const projects = all.filter((p) => p.cwd !== update.cwd);
+		const previous = all.find((p) => p.cwd === update.cwd);
+		const next: ProjectPrefs = { ...previous, ...update };
+		if (next.name !== undefined) {
+			const trimmed = next.name.trim();
+			if (trimmed) next.name = trimmed;
+			else delete next.name;
 		}
-		if (next.pinned || next.hidden || next.addedAt || next.alias) projects.push(next);
+		if (next.pinned || next.hidden || next.addedAt || next.name) projects.push(next);
 		await writeFile(this.projectsPath, `${JSON.stringify({ projects }, null, 2)}\n`, { mode: 0o600 });
 		this.broadcast({ type: "projects_changed" });
 	}

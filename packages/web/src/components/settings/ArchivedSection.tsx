@@ -6,7 +6,7 @@ import { useSessionActions } from "@/components/SessionMenu";
 import { Group } from "@/components/settings/parts";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { projectName, relativeTime, sessionTitle } from "@/lib/format";
+import { basename, relativeTime, sessionTitle } from "@/lib/format";
 import { groupByProject } from "@/lib/session-order";
 import { useApp } from "@/stores/app";
 import { useSettings } from "@/stores/settings";
@@ -89,7 +89,7 @@ export function ArchivedSection() {
 						title={group.cwd}
 					>
 						<FolderOpen className="size-3.5 shrink-0" />
-						<span className="truncate">{projectName(group.cwd, group.alias)}</span>
+						<span className="truncate">{group.name?.trim() || basename(group.cwd) || group.cwd}</span>
 					</h3>
 					<Group>
 						{group.sessions.map((session) => (

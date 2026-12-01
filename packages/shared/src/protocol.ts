@@ -34,16 +34,18 @@ export const MIN_PROTOCOL_VERSION = 2;
  *   backend presents asks as editor interactions with a JSON answer template.
  * - "fs.tree": fs.listDir understands `tree` (decisions D26). Without it, the side panel's file tree
  *   falls back to plain listings (no dotfiles, no gitignore filtering).
+ * - "fs.listDir.includeHidden": fs.listDir can include dot-prefixed entries in plain listings.
  * - "git": the read-only git.* methods and `git_changed` (decisions D26, docs/git.md P1). Absent when
  *   git is not installed on the backend machine.
  * - "terminal": terminal.* methods and `terminal_event` frames (decisions D26). Absent when the PTY
  *   module cannot load on the backend machine.
  * - "interaction.tui": extension TUI components (`ctx.ui.custom()`) shown as `tui` interactions,
  *   driven with interactions.tuiAction and refreshed by `interaction_updated` (decisions D27).
+ * - "ui.extensions": generic per-session extension GUI calls, state, and events (D28).
+ * - "ui.extensions.client": per-session extension client scripts and slot contributions (D28 S5).
  * - "subagents": built-in subagent tool, read-only child session inspection, and `subagents.list`.
  * - "providers.account": plugin provider account usage/quota reads (`providers.accountUsage`) and
  *   daily check-ins (`providers.checkin`), plus `ProviderInfo.accountFeatures`.
- * - "projects.alias": project display aliases in `projects.list` and `projects.update`.
  */
 export type Capability =
 	| "packages.manage"
@@ -51,13 +53,15 @@ export type Capability =
 	| "upload.chunked"
 	| "interaction.ask"
 	| "fs.tree"
+	| "fs.listDir.includeHidden"
 	| "git"
 	| "git.commitDiff"
 	| "terminal"
 	| "interaction.tui"
+	| "ui.extensions"
+	| "ui.extensions.client"
 	| "subagents"
-	| "providers.account"
-	| "projects.alias";
+	| "providers.account";
 
 // ---------------------------------------------------------------------------
 // Domain types
@@ -504,8 +508,8 @@ export interface BranchPoint {
 /** Per-environment project preferences, stored on the backend. */
 export interface ProjectPrefs {
 	cwd: string;
-	/** Display-only name; absent means use the folder basename. */
-	alias?: string;
+	/** Custom display name (alias) in the UI; empty string in `projects.update` clears it. */
+	name?: string;
 	pinned?: boolean;
 	/** Hidden from the sidebar; its sessions are kept. */
 	hidden?: boolean;
@@ -972,6 +976,18 @@ export interface ExtensionWidget {
 	placement: "aboveEditor" | "belowEditor";
 }
 
+export type ExtensionClientContribution =
+	| { slot: "sidePanel.tab"; id: string; title: string }
+	| { slot: "settings.section"; id: string; title: string; description?: string };
+
+export interface ExtensionClientInfo {
+	/** SHA-256 hex digest of the browser script, present when `path` was loaded. */
+	hash?: string;
+	/** SHA-256 hex digest of the ES module, present when `module` was loaded. */
+	moduleHash?: string;
+	contributes: ExtensionClientContribution[];
+}
+
 /** Full, self-contained state of one loaded session. Clients rebuild from it after (re)connect. */
 export interface SessionState {
 	sessionId: string;
@@ -1010,8 +1026,14 @@ export interface SessionState {
 	userBranches?: (BranchPoint | null)[];
 	/** How full the model's context window is. Undefined without a model. */
 	contextUsage?: ContextUsageInfo;
+	/** Per-namespace state set by extensions through argon:ui:state (D28). */
+	extensionStates?: Record<string, unknown>;
+	/** Per-namespace client metadata and slot contributions (D28 S5). */
+	extensionClients?: Record<string, ExtensionClientInfo>;
 	/** Undefined until the MCP extension reports (or when it is disabled). */
 	mcp?: McpStatus;
+	/** Ids of the extensions this session loaded (same ids as ExtensionInfo.id, e.g. "builtin:subagent"); undefined until the backend reports (older backends never do). */
+	loadedExtensions?: string[];
 	/** True for read-only views such as subagent transcripts; mutating RPCs are rejected (abort still allowed). */
 	readOnly?: boolean;
 	/** Parent session id when this session was spawned as a subagent. */
@@ -1104,8 +1126,12 @@ export type SessionEvent =
 	| { type: "working_message_changed"; message?: string }
 	/** `lines` undefined: the extension removed its header / footer. */
 	| { type: "extension_chrome_changed"; slot: "header" | "footer"; lines?: string[] }
+	| { type: "extension_client_changed"; namespace: string; client?: ExtensionClientInfo }
+	| { type: "extension_state_changed"; namespace: string; state?: unknown }
+	| { type: "extension_event"; namespace: string; name: string; data?: unknown }
 	| { type: "notification"; level: "info" | "warning" | "error"; message: string }
 	| { type: "mcp_changed"; mcp: McpStatus }
+	| { type: "extensions_loaded"; ids: string[] }
 	| { type: "context_usage_changed"; usage?: ContextUsageInfo }
 	| { type: "branches_changed"; userBranches: (BranchPoint | null)[] }
 	/** Replace the whole state (used after operations that rebuild history, e.g. compaction). */
@@ -1313,15 +1339,25 @@ export interface Methods {
 	 * extensions and uninstall whole packages (`packages.change`) instead.
 	 */
 	"extensions.remove": { params: { id: string }; result: Record<string, never> };
+	"extensions.call": {
+		params: { sessionId: string; namespace: string; method: string; params?: unknown };
+		result: { result: unknown };
+	};
+	"extensions.clientModule": {
+		/** Omit kind to request the browser script. */
+		params: { sessionId: string; namespace: string; kind?: "script" | "module" };
+		result: { hash: string; code: string };
+	};
 	"extensions.reload": { params: Record<string, never>; result: Record<string, never> };
 	"environment.info": { params: Record<string, never>; result: EnvironmentInfo };
 	/**
-	 * Without `tree` (folder picker): no dotfiles. With `tree` (capability "fs.tree", the side panel's file
-	 * tree): dotfiles are listed, except `.git`; inside a git work tree, entries git ignores are left out,
-	 * and `node_modules` always is. At most 5000 entries, then `truncated`.
+	 * Without `tree` (folder picker): no dotfiles unless `includeHidden` (capability
+	 * "fs.listDir.includeHidden") is true. With `tree` (capability
+	 * "fs.tree", the side panel's file tree): dotfiles are listed, except `.git`; inside a git work tree,
+	 * entries git ignores are left out, and `node_modules` always is. At most 5000 entries, then `truncated`.
 	 */
 	"fs.listDir": {
-		params: { path?: string; dirsOnly?: boolean; tree?: boolean };
+		params: { path?: string; dirsOnly?: boolean; tree?: boolean; includeHidden?: boolean };
 		result: { path: string; parent?: string; entries: DirEntry[]; truncated?: boolean };
 	};
 	/**
@@ -1688,8 +1724,7 @@ export interface Methods {
 	};
 	"projects.list": { params: Record<string, never>; result: { projects: ProjectPrefs[] } };
 	"projects.update": {
-		/** Partial patch; alias: null removes the display alias without changing other preferences. */
-		params: Omit<ProjectPrefs, "alias"> & { alias?: string | null };
+		params: ProjectPrefs;
 		result: Record<string, never>;
 	};
 	"projects.setTrust": {

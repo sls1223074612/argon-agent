@@ -2,7 +2,7 @@ import { type ReactNode, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { projectName } from "@/lib/format";
+import { projectTitle } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useApp } from "@/stores/app";
 import { useSettings } from "@/stores/settings";
@@ -104,7 +104,7 @@ export function ScopeSwitch() {
 	const cwd = useSettings((s) => s.cwd);
 	const scope = useSettings((s) => s.scope);
 	const setScope = useSettings((s) => s.setScope);
-	const alias = useApp((s) => s.projects.find((project) => project.cwd === cwd)?.alias);
+	const projects = useApp((s) => s.projects);
 	if (!cwd) return null;
 	return (
 		<Segmented
@@ -113,7 +113,11 @@ export function ScopeSwitch() {
 			onChange={setScope}
 			options={[
 				{ value: "global", label: t("settings.general.scopeGlobal") },
-				{ value: "project", label: `${t("settings.general.scopeProject")} · ${projectName(cwd, alias)}`, title: cwd },
+				{
+					value: "project",
+					label: `${t("settings.general.scopeProject")} · ${projectTitle(cwd, projects)}`,
+					title: cwd,
+				},
 			]}
 		/>
 	);

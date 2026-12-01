@@ -1,4 +1,4 @@
-import type { SessionSummary } from "@argon/shared";
+import type { ProjectPrefs, SessionSummary } from "@argon/shared";
 import { getLanguage, t } from "@/i18n";
 
 export function basename(path: string): string {
@@ -7,7 +7,8 @@ export function basename(path: string): string {
 	return index === -1 ? trimmed : trimmed.slice(index + 1) || trimmed;
 }
 
-export function projectName(cwd: string, alias?: string): string {
+export function projectTitle(cwd: string, projects?: readonly ProjectPrefs[]): string {
+	const alias = projects?.find((p) => p.cwd === cwd)?.name?.trim();
 	return alias || basename(cwd) || cwd;
 }
 

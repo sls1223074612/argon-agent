@@ -8,7 +8,7 @@
  */
 
 import { existsSync } from "node:fs";
-import type { ExtensionToolView, FileDiff, TranscriptItem } from "@argon/shared";
+import type { ExtensionToolView, FileDiff, Methods, TranscriptItem } from "@argon/shared";
 import {
 	applySessionEvent,
 	type BranchPoint,
@@ -55,11 +55,15 @@ import { createAskExtension } from "./ask.ts";
 import { generateTitle, titleModel } from "./auto-title.ts";
 import { createBuiltinExtensions, sessionMcpOptions } from "./builtin-extensions.ts";
 import { previewDiff, resultDiff } from "./diff-preview.ts";
-import type { ExtensionConfigStore } from "./extension-config.ts";
+import { type ExtensionConfigStore, extensionId } from "./extension-config.ts";
 import { displayHints, ExtensionRenderer } from "./extension-render.ts";
+import { createExtensionUiBridge, type ExtensionUiBridge } from "./extension-ui-bridge.ts";
 import { completeFile, type FileCompletion } from "./file-completion.ts";
 import { InteractionBroker } from "./interactions.ts";
-import { log } from "./log.ts";
+import { createLogger } from "./log.ts";
+
+const log = createLogger("session");
+
 import { createMcpBridge, type McpBridge, type McpSignInUi } from "./mcp-bridge.ts";
 import { activeToolNames } from "./model-family.ts";
 import { createNestedDiffExtension } from "./nested-diffs.ts";
@@ -234,10 +238,12 @@ export class ManagedSession {
 	private readonly trust: { extensions?: LoadExtensionsResult; decision?: ResolvedProjectTrust };
 	private readonly subagentConfig?: SubagentRuntimeOptions;
 	private readonly readOnly: boolean;
+	private readonly extensionIds: Map<string, string>;
 
 	private constructor(
 		private readonly runtime: AgentSessionRuntime,
 		private readonly mcp: McpBridge,
+		private readonly extensionUi: ExtensionUiBridge,
 		private readonly agentDir: string,
 		permissionMode: PermissionMode,
 		private appliedToolPreset: ToolPreset,
@@ -247,10 +253,11 @@ export class ManagedSession {
 		private readonly modelRuntime?: ModelRuntime,
 		private readonly settings?: ArgonSettingsStore,
 		trust: { extensions?: LoadExtensionsResult; decision?: ResolvedProjectTrust } = {},
-		options: { readOnly?: boolean; subagent?: SubagentRuntimeOptions } = {},
+		options: { readOnly?: boolean; subagent?: SubagentRuntimeOptions; extensionIds?: Map<string, string> } = {},
 	) {
 		const session = runtime.session;
 		this.trust = trust;
+		this.extensionIds = options.extensionIds ?? new Map();
 		this.subagentConfig = options.subagent;
 		this.readOnly = Boolean(options.readOnly || options.subagent);
 		const created = Date.parse(session.sessionManager.getHeader()?.timestamp ?? "");
@@ -289,6 +296,7 @@ export class ManagedSession {
 
 	/** Create a new session in `cwd`, or open an existing session file. */
 	static async load(target: SessionTarget, deps: ManagedSessionDeps): Promise<ManagedSession> {
+		const extensionIds = new Map<string, string>();
 		// The permission extension is created before the ManagedSession exists; it calls through this ref.
 		let self: ManagedSession | undefined;
 		const permissionExtension = createPermissionExtension({
@@ -310,6 +318,7 @@ export class ManagedSession {
 				),
 		});
 		const mcp = createMcpBridge();
+		const extensionUi = createExtensionUiBridge();
 		let projectTrust: ResolvedProjectTrust | undefined;
 		const trust: { extensions?: LoadExtensionsResult; decision?: ResolvedProjectTrust } = {};
 		const trustErrors: string[] = [];
@@ -359,7 +368,7 @@ export class ManagedSession {
 			const subagentExtensionFilter = subagentConfig
 				? (resource: { path: string; enabled: boolean }) => {
 						const lower = resource.path.toLowerCase();
-						if (lower === "builtin:subagent" || lower === "builtin:ask" || lower.includes("pi-subagents")) {
+						if (lower === "builtin:ask") {
 							return false;
 						}
 						if (subagentConfig.enableExtensions === false) return false;
@@ -393,38 +402,37 @@ export class ManagedSession {
 						sessionMcpOptions(agentDir, sessionManager, deps.settings),
 					);
 
-			const parentSubagentExtension =
-				!subagentConfig && deps.sessionHost?.spawnSubagent
-					? createSubagentExtension({
-							agentDir,
-							argonHome: deps.settings.argonHome,
-							modelRuntime: deps.modelRuntime,
-							getSubagentSettings: () => deps.settings.get().subagents ?? {},
-							getParentPermissionMode: () => self?.state.permissionMode ?? deps.settings.permissionModeFor(cwd),
-							getParentSessionId: () => self?.state.sessionId ?? "",
-							spawnChildSession: (opts) => {
-								if (!self || !deps.sessionHost?.spawnSubagent) throw new Error("Subagent host unavailable");
-								return deps.sessionHost.spawnSubagent({
-									...opts,
-									parentBroker: self.broker,
-									parentAllowedDomains: self.networkAllowedDomains,
-								});
-							},
-							releaseChildSession: (childId) => deps.sessionHost?.releaseSubagent?.(childId),
-							confirmProjectAgents: async (names, signal) => {
-								if (!self) return false;
-								const response = await self.broker.request(
-									{
-										kind: "confirm",
-										title: "Allow project subagent definitions?",
-										message: `This project defines subagents (${names.join(", ")}). Their instructions will run in isolated sessions.`,
-									},
-									{ signal, fallback: { confirmed: false } },
-								);
-								return "confirmed" in response && response.confirmed === true;
-							},
-						})
-					: undefined;
+			const parentSubagentExtension = deps.sessionHost?.spawnSubagent
+				? createSubagentExtension({
+						agentDir,
+						argonHome: deps.settings.argonHome,
+						modelRuntime: deps.modelRuntime,
+						getSubagentSettings: () => deps.settings.get().subagents ?? {},
+						getParentPermissionMode: () => self?.state.permissionMode ?? deps.settings.permissionModeFor(cwd),
+						getParentSessionId: () => self?.state.sessionId ?? "",
+						spawnChildSession: (opts) => {
+							if (!self || !deps.sessionHost?.spawnSubagent) throw new Error("Subagent host unavailable");
+							return deps.sessionHost.spawnSubagent({
+								...opts,
+								parentBroker: subagentConfig?.parentBroker ?? self.broker,
+								parentAllowedDomains: subagentConfig?.parentAllowedDomains ?? self.networkAllowedDomains,
+							});
+						},
+						releaseChildSession: (childId) => deps.sessionHost?.releaseSubagent?.(childId),
+						confirmProjectAgents: async (names, signal) => {
+							if (!self) return false;
+							const response = await (subagentConfig?.parentBroker ?? self.broker).request(
+								{
+									kind: "confirm",
+									title: "Allow project subagent definitions?",
+									message: `This project defines subagents (${names.join(", ")}). Their instructions will run in isolated sessions.`,
+								},
+								{ signal, fallback: { confirmed: false } },
+							);
+							return "confirmed" in response && response.confirmed === true;
+						},
+					})
+				: undefined;
 
 			const services = await createAgentSessionServices({
 				cwd,
@@ -455,8 +463,12 @@ export class ManagedSession {
 								appendSystemPromptOverride: (base) => [...subagentConfig.systemPromptAppendices, ...base],
 							}
 						: {}),
-					extensionFilter: subagentExtensionFilter,
+					extensionFilter: (resource) => {
+						extensionIds.set(resource.path, extensionId(resource));
+						return subagentExtensionFilter?.(resource) ?? resource.enabled;
+					},
 					extensionFactories: [
+						extensionUi.extension,
 						permissionExtension,
 						...(!subagentConfig
 							? [
@@ -543,6 +555,7 @@ export class ManagedSession {
 		const managed = new ManagedSession(
 			runtime,
 			mcp,
+			extensionUi,
 			deps.agentDir,
 			subagentConfig
 				? subagentConfig.permissionMode
@@ -555,21 +568,23 @@ export class ManagedSession {
 			deps.modelRuntime,
 			deps.settings,
 			trust,
-			{ readOnly: isReadOnlyTarget, subagent: subagentConfig },
+			{ readOnly: isReadOnlyTarget, subagent: subagentConfig, extensionIds },
 		);
 		self = managed;
 		for (const message of trustErrors) managed.appendDiagnostic({ level: "error", source: "extension", message });
 		await managed.bind();
 		managed.applyToolSet(initialPreset);
 		if (subagentConfig) {
-			const active = managed.session
-				.getActiveToolNames()
-				.filter((name) => name !== "subagent" && !name.startsWith("subagent_"));
 			if (subagentConfig.agent.tools) {
 				const allowed = new Set(subagentConfig.agent.tools);
-				managed.session.setActiveToolsByName(active.filter((name) => allowed.has(name)));
-			} else {
-				managed.session.setActiveToolsByName(active);
+				// An explicit role tool set must not lose bash/search tools just because
+				// the parent's codemode-only preset hid them during extension binding.
+				managed.session.setActiveToolsByName(
+					managed.session
+						.getAllTools()
+						.map((tool) => tool.name)
+						.filter((name) => allowed.has(name)),
+				);
 			}
 		}
 		// After binding: session_start handlers (e.g. MCP config loading) can add diagnostics.
@@ -1329,10 +1344,22 @@ export class ManagedSession {
 	// Internals
 	// -------------------------------------------------------------------------
 
+	callExtension(namespace: string, method: string, params: unknown): Promise<unknown> {
+		return this.extensionUi.call(namespace, method, params);
+	}
+
+	getExtensionClientModule(
+		namespace: string,
+		kind?: Methods["extensions.clientModule"]["params"]["kind"],
+	): Methods["extensions.clientModule"]["result"] {
+		return this.extensionUi.clientModule(namespace, kind);
+	}
+
 	private async bind(): Promise<void> {
 		const session = this.session;
 		// Subscribe before binding so events from session_start handlers are not lost.
 		this.unsubscribe = session.subscribe((event) => this.handlePiEvent(event));
+		this.extensionUi.onEvent((event) => this.emit(event));
 		this.mcp.onStatus((mcp) => this.emit({ type: "mcp_changed", mcp }));
 		this.resetFromSession();
 		const ui = createUIBridge(this.broker, (event) => this.emit(event));
@@ -1390,6 +1417,20 @@ export class ManagedSession {
 				});
 			},
 		});
+		this.reportLoadedExtensions();
+	}
+
+	private reportLoadedExtensions(): void {
+		const ids = [
+			...new Set(
+				this.session.resourceLoader.getExtensions().extensions.flatMap(({ path }) => {
+					const id = this.extensionIds.get(path) ?? (path.startsWith("builtin:") ? path : undefined);
+					return id ? [id] : [];
+				}),
+			),
+		].sort();
+		if (JSON.stringify(ids) !== JSON.stringify(this.state.loadedExtensions))
+			this.emit({ type: "extensions_loaded", ids });
 	}
 
 	private async reload(): Promise<void> {
@@ -1397,6 +1438,10 @@ export class ManagedSession {
 		this.reloading = true;
 		try {
 			this.disposeWidgets();
+			// Extensions re-register and republish after reload.
+			this.extensionUi.clear();
+			for (const namespace of Object.keys(this.state.extensionStates ?? {}))
+				this.emit({ type: "extension_state_changed", namespace });
 			for (const { key } of this.state.widgets) this.emit({ type: "widget_changed", key });
 			this.clearDisplayCache();
 			await this.session.reload();
@@ -1407,6 +1452,7 @@ export class ManagedSession {
 			if (previousDisplay !== JSON.stringify([this.state.items, this.state.tools]))
 				this.emit({ type: "reset", state: this.state });
 			else this.state = previousState;
+			this.reportLoadedExtensions();
 			if (!this.trustRefresh && this.trust.decision) {
 				this.appliedProjectTrust = this.trust.decision.trusted;
 				this.emit({ type: "project_trust_changed", trust: this.trust.decision.info });
@@ -1860,12 +1906,7 @@ export class ManagedSession {
 		diff: FileDiff[] | undefined,
 	): Promise<{ allow: true; waited: boolean } | { allow: false; reason: string }> {
 		if (this.subagentConfig) {
-			const violation = subagentBoundaryViolation(
-				this.subagentConfig.policy,
-				check.toolName,
-				check.input,
-				this.state.cwd,
-			);
+			const violation = subagentBoundaryViolation(this.subagentConfig.policy, check.toolName, check.input);
 			if (violation) {
 				return {
 					allow: false,

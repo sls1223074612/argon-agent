@@ -47,10 +47,11 @@
 - [x] 自动生成会话标题（首轮结束后由后端生成标题。）
 - [x] 自动标题失败恢复：后续正常结束的轮次允许重试，每次加载最多尝试 3 次；防止并发请求，失败记录 warn 日志，保留已有名称。
 - [x] 项目列表管理：固定、移除、"最近项目"（侧栏支持固定、隐藏和恢复项目，新建会话对话框已有最近项目。）
-- [x] 项目别名：侧栏右键「重命名项目」，仅更改显示名称，留空恢复目录名；别名按环境保存并可搜索，旧后端不显示入口。
 - [x] 先添加项目再建会话：侧栏“Add project”选目录（`ProjectPrefs.addedAt`，没有会话的项目也列出），项目旁的 + 直接新建会话；“New session”/⌘⇧O 在当前项目新建，当前已是空会话时只聚焦输入框；还没发过消息的空会话不出现在侧栏，再次新建时复用它
 - [x] 侧栏交互（D16）：会话行悬停时右侧显示归档按钮，原 `...` 菜单改为在鼠标位置弹出的右键菜单；项目标题的菜单也改为右键，增加“项目设置…”；每个项目默认显示 5 条会话，其余收进“显示更多”
 - [x] 会话置顶（D16）：右键置顶/取消置顶，侧栏顶部独立的 Pinned 分区（`sessions.setPinned`，记在 `session-prefs.json`）
+- [x] 项目别名与目录选择器优化（2026-11-30）：`ProjectPrefs.name` 支持项目显示名称（侧栏项目右键“重命名…”内联编辑或“项目设置…”填写，清空恢复原文件夹名，侧栏/置顶/归档/设置范围同步展示并参与搜索）；应用内 `AddProjectDialog` 升级为 VS Code 风格输入实时筛选与路径跳转、高亮匹配、键盘上下/Tab/回车导航及显示隐藏目录开关（`fs.listDir.includeHidden`）
+  - [x] 目录选择器回归修复（2026-11-30）：确认时解析手输路径，保留加载期间的输入和失败提示，修复焦点导航与双击添加，按后端能力显示隐藏目录开关。
 
 ### 设置与账号
 
@@ -97,12 +98,11 @@
 - [x] **打包冒烟**：`packages/desktop`（electron-vite + electron-builder），main 拉起 utilityProcess backend，renderer 复用 web；已产出 macOS arm64 `.app` / DMG。`npm run smoke:desktop` 覆盖 ESM、Codemode / 图像 worker、QuickJS / Photon WASM、jiti 用户 TS 扩展、MCP 子进程及退出清理。backend 和依赖显式 asarUnpack，见 [桌面开发与打包](desktop.md) 和 D14
 - [x] 确认 Electron 自带的 Node 版本 ≥ 22.19：Electron 45.5.0 的实际 utilityProcess 为 Node 24.22.3
 - [x] backend 基础生命周期：崩溃最多重启三次，复用原端口/token，由前端既有离线提示和 SessionMirror 重连；退出等待 dispose，十秒超时 kill，加应用退出同步兜底。冒烟验证 session_shutdown 和 MCP 清理
-- [x] Windows 开发版与安装版隔离：开发默认使用独立的 `ARGON_HOME` 和 Chromium 配置目录，避免缓存访问被拒绝和单实例锁冲突；已验证安装版运行时开发版仍能启动并连接后端。
 - [ ] 桌面异常恢复验证：真实运行中 backend 崩溃、连续启动失败、退出超时；启动失败后的原生错误提示与重试入口
 - [x] 传输选型（D6）：本地 WebSocket，系统分配随机端口，main 注入 token；`argon://app` 独立 Origin，保留 Host/Origin/token 校验
 - [x] 托盘：macOS / Windows 关闭窗口时隐藏，保留 renderer 和后端任务；提供显示 / 退出菜单（打包冒烟覆盖隐藏与恢复，实机验证待完成）
-- [x] 原生文件夹选择：桌面本机环境的添加项目弹窗在「返回上级」旁提供系统选择器；取消不改变目录，选中后由 backend 校验并浏览，失败时保留应用内目录列表。普通 Web 使用 Edge 验证继续使用内置列表，SSH/WSL 的入口隐藏通过模拟桌面连接验证；macOS/Linux 原生窗口待实机验证。
-- [ ] 其他原生能力：系统通知（任务完成、等待审批）、全局快捷键、在 Finder / 编辑器中打开
+- [x] 原生文件夹选择（2026-11-30）：desktop 本机环境（`activeId === "local"`）添加项目时直接通过 `argonDesktop.pickDirectory` 打开系统原生文件夹选择对话框；Web 端及 SSH / WSL 远端环境自动使用应用内目录选择器
+- [ ] 原生能力：系统通知（任务完成、等待审批）、全局快捷键、在 Finder / 编辑器中打开
 - [x] 窗口标题栏：macOS 隐藏系统标题栏，红绿灯融入侧栏顶行；Windows 使用原生 Window Controls Overlay，按钮融入应用右上角并跟随系统主题；应用顶栏可拖拽，交互控件排除拖拽，Windows 控件区留白
 - [x] 右侧面板展开/收起使用与左侧一致的 200ms 滑动动画，内容宽度保持稳定；拖动调宽时停用动画，并尊重减少动态效果设置
 - [x] 跨启动记忆窗口大小、位置和最大化状态；按当前显示器工作区恢复，显示器断开或缩放变化后修正普通窗口位置和大小
@@ -111,7 +111,7 @@
 - [x] 应用内检查更新与下载安装包 + 腾讯 CNB 镜像源（设置 → 通用 → 应用更新：支持启动时自动检查、手动检查、直接下载当前平台安装包到下载目录并打开/定位；桌面更新与 Linux 远程 Runtime 共用 GitHub / 腾讯 CNB 下载源切换，中文环境默认 CNB；`release.yml` 打包发布后经 `scripts/cnb-release.mjs` 自动同步 tag、Release 与全部附件到 `cnb.cool/ark1ee/argon`）
 - [x] GitHub Actions 自动发版：普通推送和 PR 只运行 CI；推送版本 tag 后通过 CI，再打包 Windows x64 / macOS arm64，通过冒烟后发布 Release，预发布 tag 标记为 prerelease（工作流已配置，待 GitHub 实跑验收）
 - [x] CNB Release 同步请求使用单一 `Accept: application/json`，修复组合媒体类型导致的 HTTP 406；补充请求头回归断言，待重新发版验证。
-- [x] 安全：renderer 开启 sandbox + contextIsolation，禁用 Node integration；preload 仅暴露受限接口，外链交给系统浏览器
+- [x] 安全：renderer 开启 sandbox + contextIsolation，禁用 Node integration；没有 preload API，外链交给系统浏览器
 - [x] 内置 rg / fd（D23）：打包时按平台取固定版本，backend 启动时校验后放进 `agent/bin`；状态显示在设置 → 资源页底部（desktop 自带，通常只有一行“就绪”）；缺失或下载失败时展开到页首，可换下载源或手动上传
 
 ## 沙箱（权限控制的主要手段）
@@ -196,7 +196,7 @@
 
 独立 server 模式（backend 常驻在服务器上，桌面、浏览器、手机直连）的规划草案见 [server.md](server.md)，待逐项讨论。
 
-- [ ] SSH 新增主机、GUI 指纹确认与密码登录（默认引导部署免密密钥 + 钥匙串兜底）：方案草案见 [ssh-onboarding.md](ssh-onboarding.md)
+- [x] SSH 新增主机、GUI 指纹确认与密码登录（2026-11-30）：单行地址/命令解析写入 `~/.ssh/config`（置于通配 `Host` / `Match` 前，`ssh -G` 自检回滚）、私有 `ControlMaster` 复用、`SSH_ASKPASS` 交互弹窗（主机指纹、密码、私钥口令、OTP），默认自动部署 `~/.ssh/argon_ed25519` 免密公钥并提供 `safeStorage` 钥匙串存密兜底（单次失败熔断防 `fail2ban`）。同时修复远程重连横幅交替闪烁、主动重启误报 `Stop not confirmed` 死锁、一站式「更新并重启」与磁盘已装版本识别，以及网关 `perMessageDeflate` 下子进程 stdio 丢字节导致的高频闪断。见 [ssh-onboarding.md](ssh-onboarding.md)
 - [ ] 操作回执查询；过期/缺失回执不等于未执行，不自动重放
 - [ ] 多客户端控制租约、接管、只读旁观及旧连接 fencing
 - [ ] 多环境同时在线、混合侧栏与后台通知
@@ -304,6 +304,19 @@
 - [x] T5 用 pi 自带的 12 个示例扩展冒烟（结果见 tui-compat.md“冒烟”）；CLAUDE.md 的 pi 升级检查清单加上 pi-tui 私有字段、keybinding id、主题模块、光标标记和 ToolRenderContext 的核对
 - [ ] 以后：输入框类（`setEditorText` 等）、`registerShortcut` 入口、小游戏与交互式 diff 的专门适配
 
+## 扩展的 GUI 插槽（设计见 decisions D28，作者文档见 extension-ui.md）
+
+- [x] S1 前端 slot 注册表（`packages/web/src/slots/`）与第一批 slot：`settings.section`、`sidePanel.tab`、`composer.status`、`composer.action`、`chat.header.action`、`tool.renderer`
+- [x] S2 backend 在会话状态里报告已加载的扩展 id（`loadedExtensions` / `extensions_loaded`，经 reducer 同步）
+- [x] S3 内置功能迁移为内置 client 模块并绑定归属：右侧面板四个 tab、设置页 MCP / Subagents 分节（`web/src/slots/builtin.tsx`）；2026-12-01 浏览器实测隐藏与排序。目前只实现了 `sidePanel.tab` / `settings.section` 两个 slot，其余随 S4 按需加
+- [x] S4 扩展通道：`extensions.call`、`extension_event`、`extensionStates`、能力 `ui.extensions`
+- [x] S5 第三方扩展的前端代码：`argon:ui:client` 声明、`extensions.clientModule`、sandbox iframe 宿主 API（`window.argon`），2026-12-01 用 `docs/examples/argon-ui-counter/` 浏览器实测侧栏 tab 与设置页
+- [x] S6 受信扩展在主 React 树运行：按连接的开关（默认开），`argon:ui:client.module` + `activate(host)`，宿主 API v1（`web/src/slots/host.tsx`）；2026-12-01 浏览器实测受信 / iframe 切换
+- [ ] 受信模块的侧栏 tab 不随当前会话切换（模块只要任一会话加载了就注册），以后让 `registerSlot` 支持按会话归属
+- [ ] 扩展只能使用应用已用到的 Tailwind 类；以后考虑给宿主 API 提供样式原语或允许扩展注入 CSS
+- [x] 侧栏 tab 栏放不下时切换为紧凑模式（只显示图标，选中的 tab 保留标题，悬停显示名称）
+- [x] 扩展的设置页由任一已加载会话提供（优先当前会话）；完全没有已加载会话时仍不显示，以后考虑全局声明
+
 ## 阶段 4：对 pi 的深度定制（按需）
 
 按 D7 的优先级处理，先确认官方是否已有等价入口。
@@ -311,6 +324,7 @@
 - [ ] 重试上一次失败的回合（percho 用补丁实现了 `retryLastFailedTurn`）
 - [ ] 判断会话"真正空闲"的可靠接口（percho 补丁中的 `tryAcquireIdleLease`），后台卸载、reload 时需要
 - [x] 子代理（subagent）的可视化（内置 `builtin:subagent` 扩展、单任务/有界并行、`general-purpose`/`Explore`/`Plan` 预置角色、自定义 Markdown、上下文继承、`resume` 续聊、实时卡片与只读检视、设置页配置）
+- [x] 放宽子代理额外权限：Explore/Plan 支持只读 bash；移除子代理专属 Git/状态路径硬拦截；不再硬禁嵌套委派，改用提示词约束，保留角色工具范围、显式 deny 与正常审批/沙箱
 - [ ] Argon 专属工具（customTools）：例如在 GUI 中预览文件、打开浏览器预览
 
 ## 技术债与已知问题

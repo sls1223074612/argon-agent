@@ -26,7 +26,10 @@ import { ChunkedUploads } from "./chunked-upload.ts";
 import type { BackendConfig } from "./config.ts";
 import { listDir, readFileForDisplay, saveUpload } from "./fs-api.ts";
 import { gitCapabilities, gitCommitDiff, gitDiff, gitLog, gitRepositories, gitStatus } from "./git.ts";
-import { log } from "./log.ts";
+import { createLogger } from "./log.ts";
+
+const log = createLogger("server");
+
 import { canonicalProjectPath, projectTrustParent } from "./project-trust.ts";
 import { NotFoundError, type SessionRegistry } from "./registry.ts";
 import { listenUnix, removeSocket } from "./remote/socket.ts";
@@ -43,6 +46,8 @@ export const PACKAGE_LOCK: Record<MethodName, "exclusive" | "free"> = {
 	"extensions.setEnabled": "exclusive",
 	"extensions.remove": "exclusive",
 	"extensions.reload": "exclusive",
+	"extensions.call": "exclusive",
+	"extensions.clientModule": "free",
 	"environment.info": "free",
 	"fs.listDir": "free",
 	"models.list": "free",
@@ -282,7 +287,8 @@ export function createHandlers(
 		"tools.upload": async (params) => ({
 			status: await registry.searchTools.upload(params.tool, params.name, params.data),
 		}),
-		"fs.listDir": async (params) => listDir(params.path, params.dirsOnly ?? true, params.tree),
+		"fs.listDir": async (params) =>
+			listDir(params.path, params.dirsOnly ?? true, params.tree, undefined, params.includeHidden),
 		"git.repositories": async (params) => gitRepositories(params),
 		"git.status": async (params) => gitStatus(params, registry.gitWatcher),
 		"git.diff": async (params) => gitDiff(params),
@@ -502,6 +508,11 @@ export function createHandlers(
 			await registry.changeExtension(params.id, { remove: true });
 			return empty;
 		},
+		"extensions.call": async (params) => ({
+			result: await requireWritable(params.sessionId).callExtension(params.namespace, params.method, params.params),
+		}),
+		"extensions.clientModule": async (params) =>
+			registry.require(params.sessionId).getExtensionClientModule(params.namespace, params.kind),
 		"extensions.reload": async () => {
 			await registry.reloadExtensions();
 			return empty;
@@ -525,9 +536,9 @@ export function createHandlers(
 		},
 		"projects.list": async () => ({ projects: await registry.listProjects() }),
 		"projects.update": async (params) => {
-			if (typeof params.cwd !== "string" || !params.cwd) throw new RequestError("bad_request", "cwd is required");
-			if (params.alias !== undefined && params.alias !== null && typeof params.alias !== "string")
-				throw new RequestError("bad_request", "Invalid project alias");
+			if (!params.cwd) throw new RequestError("bad_request", "cwd is required");
+			if (params.name !== undefined && typeof params.name !== "string")
+				throw new RequestError("bad_request", "name must be a string");
 			if (params.addedAt !== undefined) {
 				const info = await stat(params.cwd).catch(() => undefined);
 				if (!info?.isDirectory()) throw new RequestError("bad_request", `Not a directory: ${params.cwd}`);
@@ -663,9 +674,11 @@ export async function startServer(registry: SessionRegistry, config: BackendConf
 						"upload.chunked",
 						"interaction.ask",
 						"interaction.tui",
+						"ui.extensions",
+						"ui.extensions.client",
+						"fs.listDir.includeHidden",
 						"subagents",
 						"providers.account",
-						"projects.alias",
 						...optionalCapabilities,
 						...(terminals.available ? ["terminal"] : []),
 					],
@@ -691,6 +704,7 @@ export async function startServer(registry: SessionRegistry, config: BackendConf
 	async function handleRequest(conn: Connection, frame: Extract<ClientFrame, { kind: "request" }>): Promise<void> {
 		const handler = handlers[frame.method] as Handler<MethodName> | undefined;
 		if (!handler) {
+			log.warn("unknown rpc method", { connId: conn.id, reqId: frame.id, method: frame.method });
 			conn.send({
 				kind: "response",
 				id: frame.id,
@@ -699,18 +713,25 @@ export async function startServer(registry: SessionRegistry, config: BackendConf
 			});
 			return;
 		}
+		const startedAt = Date.now();
 		try {
 			// Reads needed for reconnect/progress remain available during maintenance. Other session/config
 			// operations reserve access through their async preflight, closing prompt/load races.
 			const usesResources = PACKAGE_LOCK[frame.method] === "exclusive";
 			const invoke = () => handler((frame.params ?? {}) as never, conn);
 			const result = usesResources ? await registry.withPackageResources(invoke) : await invoke();
+			log.debug("rpc ok", { connId: conn.id, reqId: frame.id, method: frame.method, ms: Date.now() - startedAt });
 			conn.send({ kind: "response", id: frame.id, ok: true, result });
 		} catch (error) {
 			const code: ProtocolError["code"] =
 				error instanceof RequestError ? error.code : error instanceof NotFoundError ? "not_found" : "internal";
 			const message = error instanceof Error ? error.message : String(error);
-			if (code === "internal") log.error(`${frame.method} failed`, error);
+			const ms = Date.now() - startedAt;
+			if (code === "internal") {
+				log.error("rpc failed", { connId: conn.id, reqId: frame.id, method: frame.method, code, ms, err: error });
+			} else {
+				log.debug("rpc rejected", { connId: conn.id, reqId: frame.id, method: frame.method, code, message, ms });
+			}
 			conn.send({ kind: "response", id: frame.id, ok: false, error: { code, message } });
 		}
 	}

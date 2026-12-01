@@ -16,20 +16,18 @@ export function groupByProject(
 	const query = search.trim().toLowerCase();
 	// Added projects are listed even before their first session (while searching: when the path or alias matches).
 	for (const project of projects) {
-		if (
-			options?.archived ||
-			!project.addedAt ||
-			(query && ![project.cwd, project.alias].some((value) => value?.toLowerCase().includes(query)))
-		)
-			continue;
+		const projectMatches =
+			!query || project.cwd.toLowerCase().includes(query) || Boolean(project.name?.toLowerCase().includes(query));
+		if (options?.archived || !project.addedAt || !projectMatches) continue;
 		groups.set(project.cwd, { ...project, sessions: [], latest: project.addedAt });
 	}
 	for (const session of sessions) {
 		if (!!session.archived !== !!options?.archived) continue;
 		// Pinned sessions are listed apart (pinnedSessions), not under their project.
 		if (!options?.archived && session.pinnedAt !== undefined) continue;
-		if (!matches(session, query, prefs.get(session.cwd)?.alias)) continue;
-		const group = groups.get(session.cwd) ?? { cwd: session.cwd, ...prefs.get(session.cwd), sessions: [], latest: 0 };
+		const pref = prefs.get(session.cwd);
+		if (!matches(session, query, pref?.name)) continue;
+		const group = groups.get(session.cwd) ?? { cwd: session.cwd, ...pref, sessions: [], latest: 0 };
 		group.sessions.push(session);
 		group.latest = Math.max(group.latest, session.modifiedAt);
 		groups.set(session.cwd, group);
@@ -37,10 +35,10 @@ export function groupByProject(
 	return [...groups.values()].sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) || b.latest - a.latest);
 }
 
-function matches(session: SessionSummary, query: string, alias?: string): boolean {
+function matches(session: SessionSummary, query: string, projectName?: string): boolean {
 	return (
 		!query ||
-		[session.name, session.firstMessage, session.cwd, alias].some((value) => value?.toLowerCase().includes(query))
+		[session.name, session.firstMessage, session.cwd, projectName].some((value) => value?.toLowerCase().includes(query))
 	);
 }
 
@@ -48,13 +46,14 @@ function matches(session: SessionSummary, query: string, alias?: string): boolea
 export function pinnedSessions(
 	sessions: SessionSummary[],
 	search: string,
-	aliases?: ReadonlyMap<string, string | undefined>,
+	projects: readonly ProjectPrefs[] = [],
 ): SessionSummary[] {
 	const query = search.trim().toLowerCase();
+	const names = new Map(projects.map((p) => [p.cwd, p.name]));
 	return sessions
 		.filter(
 			(session) =>
-				session.pinnedAt !== undefined && !session.archived && matches(session, query, aliases?.get(session.cwd)),
+				session.pinnedAt !== undefined && !session.archived && matches(session, query, names.get(session.cwd)),
 		)
 		.sort((a, b) => (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0));
 }

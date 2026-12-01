@@ -1,9 +1,15 @@
 import { randomBytes } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { homedir, release } from "node:os";
-import { join, resolve, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import type { DesktopConnections, DesktopLinkState } from "@argon/shared";
+import type {
+	CreateSshHostInput,
+	DesktopConnections,
+	DesktopLinkState,
+	DesktopSshPrompt,
+	DesktopSshPromptReply,
+} from "@argon/shared";
 import {
 	app,
 	BrowserWindow,
@@ -14,12 +20,14 @@ import {
 	nativeTheme,
 	net,
 	protocol,
+	safeStorage,
 	screen,
 	session,
 	shell,
 	Tray,
 	utilityProcess,
 } from "electron";
+import { configureFileLogging, createLogger } from "../../backend/src/log.ts";
 import { type RunningGateway, startGateway, TargetError } from "../../backend/src/remote/gateway.ts";
 import { desktopShellEnvironment } from "../../backend/src/shell-environment.ts";
 import { en } from "../../web/src/i18n/locales/en.ts";
@@ -31,10 +39,16 @@ import { createRuntimeManager } from "./runtime/manager.ts";
 import { createPackageSource } from "./runtime/package.ts";
 import { createRuntimeTransport } from "./runtime/transport.ts";
 import { RUNTIME_PUBLIC_KEYS } from "./runtime-keys.ts";
+import { createSsh } from "./ssh.ts";
+import { createSshAskpassServer, type SshAskpassServer } from "./ssh-askpass.ts";
+import { createSshSecretStore, type SshSecretStore } from "./ssh-secrets.ts";
 import { createUpdateManager } from "./updater.ts";
 import { displayWorkAreas, fitWindowBounds, readWindowState, trackWindowState } from "./window-state.ts";
 
 const directory = fileURLToPath(new URL(".", import.meta.url));
+const desktopLogDir = join(resolve(process.env.ARGON_HOME ?? join(homedir(), ".argon")), "logs");
+configureFileLogging({ dir: desktopLogDir, filename: "desktop.log" });
+const log = createLogger("desktop");
 const origin = "argon://app";
 const rendererUrl = !app.isPackaged ? process.env.ELECTRON_RENDERER_URL : undefined;
 const token = randomBytes(32).toString("base64url");
@@ -54,78 +68,48 @@ let gatewayClosed = false;
 let activeId = "local";
 let link: DesktopLinkState | undefined;
 let switching = Promise.resolve();
-let connectionRevision = 0;
-let pickingDirectory = false;
-let runtime: ReturnType<typeof createRuntimeManager>;
+let runtime: ReturnType<typeof createRuntimeManager> | undefined;
 let catalog: Awaited<ReturnType<typeof createConnections>>;
 let updater: Awaited<ReturnType<typeof createUpdateManager>>;
+let sshAskpass: SshAskpassServer | undefined;
+let sshSecrets: SshSecretStore | undefined;
+
 function emitLink(state: DesktopLinkState): void {
 	if (state.connectionId !== activeId || quitRequested) return;
 	link = state;
 	if (window && !window.isDestroyed()) window.webContents.send("argon:connections:link-state", state);
 }
-function workerPath(name: "backend" | "bridge"): string {
+function emitSshPrompt(prompt: DesktopSshPrompt | undefined): void {
+	if (quitRequested) return;
+	if (window && !window.isDestroyed()) window.webContents.send("argon:connections:ssh-prompt", prompt);
+}
+function workerPath(name: "backend" | "bridge" | "askpass"): string {
 	return app.isPackaged
 		? resolve(`${app.getAppPath()}.unpacked`, `out/main/${name}.js`)
 		: resolve(directory, `${name}.js`);
 }
-function checkSender(event: Electron.IpcMainInvokeEvent): BrowserWindow {
+function checkSender(event: Electron.IpcMainInvokeEvent): void {
 	if (!window || window.isDestroyed() || event.senderFrame !== window.webContents.mainFrame)
 		throw new Error("Unauthorized connection request");
-	return window;
 }
-ipcMain.handle("argon:pick-local-directory", async (event): Promise<string | undefined> => {
-	const owner = checkSender(event);
-	// Never open the host machine's picker for a remote backend, or before the connection
-	// catalog has been initialized. No renderer-provided path is used.
-	const pageUrl = owner.webContents.getURL();
-	if (
-		quitRequested ||
-		activeId !== "local" ||
-		!catalog?.connections.some((entry) => entry.id === activeId && entry.kind === "local") ||
-		!pageUrl ||
-		new URL(pageUrl).searchParams.has("connection") ||
-		owner.webContents.isLoadingMainFrame() ||
-		pickingDirectory
-	)
-		return undefined;
-	const revision = connectionRevision;
-	pickingDirectory = true;
-	try {
-		const result = await dialog.showOpenDialog(owner, { properties: ["openDirectory"] });
-		if (
-			result.canceled ||
-			connectionRevision !== revision ||
-			activeId !== "local" ||
-			quitRequested ||
-			owner.isDestroyed() ||
-			owner.webContents.isLoadingMainFrame() ||
-			owner.webContents.getURL() !== pageUrl ||
-			event.senderFrame !== owner.webContents.mainFrame
-		)
-			return undefined;
-		return result.filePaths[0];
-	} finally {
-		pickingDirectory = false;
-	}
-});
 ipcMain.handle("argon:connections:list", (event): DesktopConnections => {
 	checkSender(event);
+	const sshPrompt = sshAskpass?.currentPrompt();
 	return {
 		activeId,
 		connections: catalog.connections,
-		...(["ssh", "wsl"].includes(catalog.connections.find((c) => c.id === activeId)?.kind ?? "")
+		...(runtime && ["ssh", "wsl"].includes(catalog.connections.find((c) => c.id === activeId)?.kind ?? "")
 			? { runtime: runtime.info(activeId) }
 			: {}),
 		...(link ? { link } : {}),
 		...(catalog.identityChange ? { identityChange: catalog.identityChange } : {}),
+		...(sshPrompt ? { sshPrompt } : {}),
 	};
 });
 ipcMain.handle("argon:connections:switch", (event, id: unknown) => {
 	checkSender(event);
 	if (typeof id !== "string" || !catalog.connections.some((entry) => entry.id === id))
 		throw new Error("Unknown connection id");
-	if (id !== activeId) connectionRevision++;
 	const change = switching.then(async () => {
 		if (quitRequested) throw new Error("Application is quitting");
 		if (id === activeId) return;
@@ -138,6 +122,19 @@ ipcMain.handle("argon:connections:switch", (event, id: unknown) => {
 	switching = change.catch(() => {});
 	return change;
 });
+ipcMain.handle("argon:connections:retry", (event, id: unknown) =>
+	connectionMutation(event, id, async (value) => {
+		if (value !== activeId) return;
+		await catalog.retry(value);
+		runtime?.clearInstallFailure(value);
+		link = undefined;
+		void loadWindow().catch(() => console.error("Could not reload environment window"));
+	}),
+);
+ipcMain.handle("argon:connections:refresh-runtime", async (event) => {
+	checkSender(event);
+	await runtime?.refresh();
+});
 function connectionMutation(
 	event: Electron.IpcMainInvokeEvent,
 	value: unknown,
@@ -145,7 +142,6 @@ function connectionMutation(
 ) {
 	checkSender(event);
 	if (typeof value !== "string") throw new TypeError("Expected a string");
-	connectionRevision++;
 	const change = switching.then(() => {
 		if (quitRequested) throw new Error("Application is quitting");
 		return action(value);
@@ -164,6 +160,51 @@ if (process.platform !== "win32") {
 	ipcMain.handle("argon:connections:add-ssh", (event, alias: unknown) =>
 		connectionMutation(event, alias, (value) => catalog.addSsh(value)),
 	);
+	ipcMain.handle("argon:connections:ssh-preview", (event, spec: unknown, alias: unknown) => {
+		checkSender(event);
+		if (typeof spec !== "string") throw new TypeError("Expected SSH spec string");
+		if (alias !== undefined && typeof alias !== "string") throw new TypeError("Expected SSH alias string");
+		return catalog.previewSshCommand(spec, alias);
+	});
+	ipcMain.handle("argon:connections:ssh-create", (event, input: unknown) => {
+		checkSender(event);
+		if (!input || typeof input !== "object" || typeof (input as CreateSshHostInput).spec !== "string")
+			throw new TypeError("Invalid SSH host input");
+		const payload = input as CreateSshHostInput;
+		const change = switching.then(() => {
+			if (quitRequested) throw new Error("Application is quitting");
+			return catalog.createSshHost({
+				spec: payload.spec,
+				...(typeof payload.alias === "string" ? { alias: payload.alias } : {}),
+				...(typeof payload.overwriteExisting === "boolean" ? { overwriteExisting: payload.overwriteExisting } : {}),
+			});
+		});
+		switching = change.then(
+			() => {},
+			() => {},
+		);
+		return change;
+	});
+	ipcMain.handle("argon:connections:ssh-prompt-respond", (event, id: unknown, reply: unknown) => {
+		checkSender(event);
+		if (typeof id !== "string" || !reply || typeof reply !== "object") throw new TypeError("Invalid SSH prompt reply");
+		const parsed = reply as DesktopSshPromptReply;
+		if (typeof parsed.accept !== "boolean") throw new TypeError("Invalid SSH prompt reply");
+		sshAskpass?.respond(
+			id,
+			parsed.accept
+				? {
+						accept: true,
+						...(typeof parsed.secret === "string" ? { secret: parsed.secret } : {}),
+						...(parsed.persistence === "install_key" ||
+						parsed.persistence === "save_password" ||
+						parsed.persistence === "none"
+							? { persistence: parsed.persistence }
+							: {}),
+					}
+				: { accept: false },
+		);
+	});
 }
 if (process.platform === "win32") {
 	ipcMain.handle("argon:connections:wsl-distributions", (event) => {
@@ -192,11 +233,12 @@ ipcMain.handle("argon:connections:confirm-identity", (event, id: unknown) =>
 );
 for (const [channel, action] of [
 	["install", "install"],
+	["update-and-restart", "updateAndRestart"],
 	["restart", "restart"],
 	["stop", "stop"],
 ] as const) {
 	ipcMain.handle(`argon:connections:${channel}`, (event, id: unknown) =>
-		connectionMutation(event, id, (value) => runtime[action](value)),
+		connectionMutation(event, id, (value) => runtime![action](value)),
 	);
 }
 ipcMain.handle("argon:updates:get", (event) => {
@@ -212,7 +254,7 @@ ipcMain.handle("argon:updates:set-preferences", async (event, patch: unknown) =>
 		...(input.source === "github" || input.source === "cnb" ? { source: input.source } : {}),
 	});
 	if (input.source === "github" || input.source === "cnb") {
-		void runtime.refresh().catch(() => console.error("Runtime manifest unavailable"));
+		void runtime?.refresh().catch(() => console.error("Runtime manifest unavailable"));
 	}
 	return result;
 });
@@ -232,27 +274,33 @@ ipcMain.handle("argon:updates:reveal", (event) => {
 	checkSender(event);
 	return updater.revealInstaller();
 });
+ipcMain.handle("argon:pick-directory", async (event, defaultPath: unknown) => {
+	checkSender(event);
+	if (activeId !== "local") throw new Error("Native folder picker is only available for the local environment");
+	let start: string | undefined;
+	if (typeof defaultPath === "string" && defaultPath) {
+		const parent = dirname(defaultPath);
+		const candidate = parent !== defaultPath && existsSync(parent) ? parent : defaultPath;
+		if (existsSync(candidate)) start = candidate;
+	}
+	const options: Electron.OpenDialogOptions = {
+		properties: ["openDirectory", "createDirectory"],
+		...(start ? { defaultPath: start } : {}),
+	};
+	const result =
+		window && !window.isDestroyed()
+			? await dialog.showOpenDialog(window, options)
+			: await dialog.showOpenDialog(options);
+	if (result.canceled || activeId !== "local") return null;
+	return result.filePaths[0] ?? null;
+});
 let backendEnvironment: NodeJS.ProcessEnv = process.env;
 let refreshHostProxy: (setting?: unknown) => Promise<unknown> = async () => {};
-// Electron keys the lock on userData. On Windows, the development and installed apps default
-// to the same profile, causing the dev instance to quit and Chromium to contend for the cache.
-if (process.env.ARGON_DESKTOP_SMOKE) {
-	app.setPath("userData", resolve(process.env.ARGON_DESKTOP_SMOKE, "electron"));
-} else if (!app.isPackaged && process.platform === "win32") {
-	const home = resolve(process.env.ARGON_HOME ?? join(homedir(), ".argon-dev"));
-	const profile = join(home, "desktop-dev");
-	mkdirSync(profile, { recursive: true });
-	app.setPath("userData", profile);
-	app.setPath("sessionData", profile);
-	// Isolate the backend too; parallel Windows backends must not write the same Argon data.
-	process.env.ARGON_HOME = home;
-}
+// Electron keys the lock on userData; the smoke run uses its own so it can run beside a real instance.
+if (process.env.ARGON_DESKTOP_SMOKE) app.setPath("userData", resolve(process.env.ARGON_DESKTOP_SMOKE, "electron"));
 // A second instance would start a second backend on the same ARGON_HOME (concurrent package installs, auth writes).
 const primary = app.requestSingleInstanceLock();
-if (!primary) {
-	if (!app.isPackaged) console.error("An Argon desktop development instance is already running for this profile.");
-	app.quit();
-}
+if (!primary) app.quit();
 app.on("second-instance", () => focusWindow());
 const integratedChrome = process.platform === "darwin" || process.platform === "win32";
 // Translucent sidebar: macOS vibrancy, Windows 11 22H2+ (build 22621) Mica. The renderer keeps the chat pane opaque.
@@ -378,13 +426,13 @@ async function loadWindowNow(): Promise<void> {
 		});
 		window.webContents.on("render-process-gone", (_event, details) => {
 			if (quitRequested || details.reason === "clean-exit") return;
-			console.error(`Renderer process gone (${details.reason}); reloading window`);
+			log.error("renderer process gone; reloading window", { reason: details.reason, exitCode: details.exitCode });
 			scheduleWindowRetry();
 		});
 		window.webContents.on("did-fail-load", (_event, errorCode, errorDescription, _validatedURL, isMainFrame) => {
 			// -3 is ERR_ABORTED, emitted when a newer navigation supersedes an in-flight loadURL.
 			if (quitRequested || !isMainFrame || errorCode === -3) return;
-			console.error(`Main frame failed to load (${errorCode}: ${errorDescription}); retrying`);
+			log.error("main frame failed to load; retrying", { errorCode, errorDescription });
 			scheduleWindowRetry();
 		});
 	}
@@ -429,13 +477,13 @@ function startBackend(): void {
 		if (message?.type !== "ready") return;
 		clearTimeout(startup);
 		backendUrl = message.url;
-		console.error(`Desktop backend ready (Node ${message.node})`);
+		log.info("desktop backend ready", { node: message.node });
 		const shouldReload = reloadLocal && activeId === "local";
 		reloadLocal = false;
 		if (shouldReload) link = undefined;
 		if (!window || shouldReload)
-			void loadWindow().catch(() => {
-				console.error("Could not load environment window");
+			void loadWindow().catch((error) => {
+				log.error("could not load environment window", error);
 				app.quit();
 			});
 		// Existing clients reconnect to the same address and recover via SessionMirror.
@@ -460,7 +508,7 @@ function startBackend(): void {
 			app.quit();
 			return;
 		}
-		console.error(`Desktop backend exited (${code})`);
+		log.error("desktop backend exited", { code, restarts: restarts + 1 });
 		if (++restarts <= 3) setTimeout(startBackend, 1000);
 		else {
 			process.exitCode = 1;
@@ -469,21 +517,41 @@ function startBackend(): void {
 	});
 }
 
+let sshCleanupDone = false;
 app.on("before-quit", (event) => {
 	quitRequested = true;
-	if ((stopped || !child) && (!gateway || gatewayClosed)) return;
+	const needsGatewayClose = Boolean(gateway && !gatewayClosed);
+	const needsChildStop = Boolean(child && !stopped);
+	const needsSshCleanup = Boolean((sshAskpass || catalog) && !sshCleanupDone);
+	if (!needsGatewayClose && !needsChildStop && !needsSshCleanup) return;
 	event.preventDefault();
 	if (quitting) return;
 	quitting = true;
+	const tasks: Promise<unknown>[] = [];
 	if (gateway) {
-		void gateway.close().then(() => {
-			gatewayClosed = true;
-			app.quit();
+		tasks.push(
+			gateway.close().then(() => {
+				gatewayClosed = true;
+			}),
+		);
+	}
+	if (!sshCleanupDone) {
+		tasks.push(
+			Promise.allSettled([sshAskpass?.close(), catalog?.closeAllMasters()]).then(() => {
+				sshCleanupDone = true;
+			}),
+		);
+	}
+	if (tasks.length > 0) {
+		void Promise.allSettled(tasks).then(() => {
+			if (!child || stopped) app.quit();
 		});
 	}
 	child?.postMessage("shutdown");
 	setTimeout(() => {
 		child?.kill();
+		gatewayClosed = true;
+		sshCleanupDone = true;
 		stopped = true;
 		app.quit();
 	}, 10_000).unref();
@@ -575,12 +643,59 @@ void app
 				setting,
 			});
 		await refreshHostProxy();
+		const sshClientOptions =
+			process.platform !== "win32"
+				? await (async () => {
+						sshSecrets = await createSshSecretStore(join(app.getPath("userData"), "ssh-secrets.json"), {
+							isAvailable: () =>
+								safeStorage.isEncryptionAvailable() &&
+								(process.platform !== "linux" || safeStorage.getSelectedStorageBackend() !== "basic_text"),
+							encrypt: (plainText) => safeStorage.encryptString(plainText),
+							decrypt: (encrypted) => safeStorage.decryptString(encrypted),
+						});
+						sshAskpass = await createSshAskpassServer({
+							askpassEntry: workerPath("askpass"),
+							env: backendEnvironment,
+							secrets: sshSecrets,
+							emit: emitSshPrompt,
+						});
+						return {
+							askpass: sshAskpass,
+							secrets: sshSecrets,
+							async onKeyInstallFallback(alias: string, canSave: boolean) {
+								if (quitRequested || !window || window.isDestroyed()) return false;
+								const labels = (app.getLocale().startsWith("zh") ? zhCN : en).environments.ssh.auth;
+								const result = await dialog.showMessageBox(window, {
+									type: "warning",
+									message: labels.keyInstallFailed,
+									detail: alias,
+									buttons: canSave
+										? [labels.keyInstallKeepSession, labels.persistSavePassword]
+										: [labels.keyInstallKeepSession],
+									defaultId: 0,
+									cancelId: 0,
+								});
+								return result.response === 1;
+							},
+						};
+					})()
+				: undefined;
+		const sshClient = createSsh(app.isPackaged, backendEnvironment, sshClientOptions);
 		catalog = await createConnections(
 			join(app.getPath("userData"), "connections.json"),
 			app.isPackaged,
 			workerPath("bridge"),
 			backendEnvironment,
 			emitLink,
+			process.platform,
+			{
+				sshOptions: sshClientOptions,
+				sshClient,
+				maintenancePhase: (id) => runtime?.info(id).install?.phase,
+				onRemoteVersion: (id, runningVersion, installedVersion) => {
+					runtime?.remoteVersion(id, runningVersion, installedVersion);
+				},
+			},
 		);
 		updater = await createUpdateManager({
 			currentVersion: app.getVersion(),
@@ -618,7 +733,7 @@ void app
 							},
 						})
 					: undefined,
-			transport: createRuntimeTransport(app.isPackaged, backendEnvironment),
+			transport: createRuntimeTransport(app.isPackaged, backendEnvironment, undefined, sshClientOptions, sshClient),
 			authorize: catalog.runtimeTarget,
 			stopped: async (id) => {
 				if (id !== activeId) return;
@@ -680,7 +795,8 @@ void app
 			inspectWelcome: async (id, welcome) => {
 				const error = await catalog.inspectWelcome(id, welcome);
 				const version = catalog.remoteVersion(id);
-				if (!error && version) runtime.remoteVersion(id, version);
+				const installedVersion = catalog.installedVersion(id);
+				if (!error && version) runtime?.remoteVersion(id, version, installedVersion);
 				return error;
 			},
 		});
@@ -700,6 +816,6 @@ void app
 		}
 	})
 	.catch((error) => {
-		console.error(error);
+		log.error("desktop main failed", error);
 		app.exit(1);
 	});

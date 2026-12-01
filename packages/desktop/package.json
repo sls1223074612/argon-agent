@@ -1,6 +1,6 @@
 {
 	"name": "@argon/desktop",
-	"version": "0.1.13",
+	"version": "0.1.15",
 	"private": true,
 	"type": "module",
 	"description": "Argon desktop application",
@@ -44,6 +44,7 @@
 			"node_modules/**/*",
 			"out/main/backend.js",
 			"out/main/bridge.js",
+			"out/main/askpass.js",
 			"out/main/chunks/**/*"
 		],
 		"npmRebuild": false,
