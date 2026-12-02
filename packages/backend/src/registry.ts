@@ -17,6 +17,7 @@ import type {
 	ProjectPrefs,
 	SessionSummary,
 	SubagentInfo,
+	SubagentPresetInput,
 } from "@argon/shared";
 import {
 	type DefaultProjectTrust,
@@ -31,6 +32,7 @@ import { refreshImagegenExposure } from "./codex-imagegen.ts";
 import { refreshWebSearchExposure } from "./codex-web-run.ts";
 import { ExtensionConfigStore } from "./extension-config.ts";
 import { GitWatcher } from "./git.ts";
+import { GlobalExtensionHost } from "./global-extension-host.ts";
 import { configureHttpDispatcher, getProxyStatus } from "./http-proxy.ts";
 import { createLogger } from "./log.ts";
 
@@ -64,7 +66,14 @@ import {
 	writePiSettings,
 	writeProjectSettings,
 } from "./settings.ts";
-import { discoverAgents, isSubagentSessionPath, toSubagentInfo } from "./subagent/index.ts";
+import {
+	deleteUserAgent,
+	discoverAgents,
+	isBuiltinAgentName,
+	isSubagentSessionPath,
+	saveUserAgent,
+	toSubagentInfo,
+} from "./subagent/index.ts";
 import { listSessionFiles, UploadsGc } from "./uploads-gc.ts";
 
 /** pi's session directory (bootstrap.ts points PI_CODING_AGENT_SESSION_DIR at Argon's). */
@@ -101,6 +110,7 @@ export class SessionRegistry {
 	private trustRevision = 0;
 
 	readonly magpie: MagpieHost;
+	readonly globalExtensions: GlobalExtensionHost;
 	readonly extensionConfig: ExtensionConfigStore;
 	readonly packages: PackageManagement;
 	private resourceUsers = 0;
@@ -118,6 +128,12 @@ export class SessionRegistry {
 			this.broadcast({ type: "tools_status", status }),
 		);
 		void this.searchTools.start().catch((error) => log.warn("Search tool startup", error));
+		this.globalExtensions = new GlobalExtensionHost({
+			agentDir: options.agentDir,
+			modelRuntime,
+			broadcast: (event) => this.broadcast(event),
+		});
+		void this.globalExtensions.start();
 		this.projectTrustStore = new ProjectTrustStore(options.agentDir);
 		this.extensionConfig = new ExtensionConfigStore(options.agentDir);
 		this.packages = new PackageManagement(
@@ -248,6 +264,7 @@ export class SessionRegistry {
 
 	async reloadExtensions(): Promise<void> {
 		await this.extensionConfig.refresh();
+		await this.globalExtensions.reload();
 		const results = await Promise.allSettled([...this.sessions.values()].map((s) => s.refreshProjectTrust(true)));
 		this.broadcast({ type: "extensions_changed" });
 		const failure = results.find((r) => r.status === "rejected");
@@ -591,6 +608,76 @@ export class SessionRegistry {
 		return agents.map(toSubagentInfo);
 	}
 
+	async saveSubagent(
+		preset: SubagentPresetInput,
+		cwd?: string,
+	): Promise<{ agent: SubagentInfo; agents: SubagentInfo[] }> {
+		const saved = await saveUserAgent(this.options.agentDir, preset);
+		const originalName = preset.originalName?.trim();
+		if (originalName && originalName !== saved.name) {
+			await this.migrateSubagentSettingsKey(originalName, saved.name);
+		}
+		return {
+			agent: toSubagentInfo(saved),
+			agents: await this.listSubagents(cwd),
+		};
+	}
+
+	async deleteSubagent(name: string, cwd?: string): Promise<{ agents: SubagentInfo[] }> {
+		const deleted = await deleteUserAgent(this.options.agentDir, name);
+		if (!deleted) {
+			throw new RequestError("not_found", `No user subagent preset found for "${name}"`);
+		}
+		if (!isBuiltinAgentName(name)) {
+			await this.migrateSubagentSettingsKey(name, undefined);
+		}
+		return { agents: await this.listSubagents(cwd) };
+	}
+
+	private async migrateSubagentSettingsKey(fromName: string, toName: string | undefined): Promise<void> {
+		const current = this.options.settings.get().subagents ?? {};
+		const fromKey = fromName.toLowerCase();
+		let changed = false;
+
+		const nextModels = { ...(current.models ?? {}) };
+		for (const key of Object.keys(nextModels)) {
+			if (key.toLowerCase() === fromKey) {
+				const value = nextModels[key];
+				delete nextModels[key];
+				if (toName && value) nextModels[toName] = value;
+				changed = true;
+			}
+		}
+
+		const nextThinking = { ...(current.thinking ?? {}) };
+		for (const key of Object.keys(nextThinking)) {
+			if (key.toLowerCase() === fromKey) {
+				const value = nextThinking[key];
+				delete nextThinking[key];
+				if (toName && value) nextThinking[toName] = value;
+				changed = true;
+			}
+		}
+
+		let nextDisabled = current.disabled ? [...current.disabled] : undefined;
+		if (nextDisabled?.some((entry) => entry.toLowerCase() === fromKey)) {
+			nextDisabled = nextDisabled.filter((entry) => entry.toLowerCase() !== fromKey);
+			if (toName) nextDisabled.push(toName);
+			changed = true;
+		}
+
+		if (changed) {
+			await this.options.settings.update({
+				subagents: {
+					...current,
+					models: nextModels,
+					thinking: nextThinking,
+					disabled: nextDisabled ?? [],
+				},
+			});
+		}
+	}
+
 	async listModels(cwd?: string): Promise<MethodResult<"models.list">> {
 		const available = await this.modelRuntime.getAvailable();
 		const models: ModelInfo[] = available.map((model) => ({
@@ -625,6 +712,7 @@ export class SessionRegistry {
 
 	async dispose(): Promise<void> {
 		await this.packages.dispose();
+		await this.globalExtensions.dispose();
 		this.gitWatcher.dispose();
 		await this.uploadsGc.dispose();
 		await this.prefs.flush();

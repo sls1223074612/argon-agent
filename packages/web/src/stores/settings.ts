@@ -13,8 +13,11 @@ import type {
 	GlobalEvent,
 	McpConfigFile,
 	PiSettings,
+	PluginDetail,
 	PluginInfo,
+	PluginMarketItem,
 	PluginsStatus,
+	PluginUpdateInfo,
 	ProjectPiSettings,
 	ProjectSettingsInfo,
 	ProviderAccountUsage,
@@ -25,6 +28,7 @@ import type {
 	SearchToolName,
 	SearchToolsStatus,
 	SubagentInfo,
+	SubagentPresetInput,
 } from "@argon/shared";
 import { toast } from "sonner";
 import { create } from "zustand";
@@ -104,6 +108,8 @@ interface SettingsState {
 	refreshSettings(): Promise<void>;
 	refreshPlugins(): Promise<void>;
 	refreshSubagents(): Promise<void>;
+	saveSubagent(preset: SubagentPresetInput): Promise<boolean>;
+	deleteSubagent(name: string): Promise<boolean>;
 	/** The global mcp.json and the project's (with a cwd). */
 	mcp: { global: McpConfigFile; project?: McpConfigFile } | undefined;
 	refreshMcp(): Promise<void>;
@@ -120,7 +126,9 @@ interface SettingsState {
 	loadAccountUsage(providerId: string): Promise<void>;
 	checkinProvider(providerId: string): Promise<ProviderCheckinResult | undefined>;
 
-	searchPlugins(query: string): Promise<{ name: string; version: string; description?: string }[]>;
+	searchPlugins(query: string): Promise<PluginMarketItem[]>;
+	getPluginDetail(name: string): Promise<PluginDetail | undefined>;
+	checkPluginUpdates(): Promise<{ checkedAt: string; updates: PluginUpdateInfo[] } | undefined>;
 	changePlugin(action: "install" | "remove", spec: string): Promise<boolean>;
 	/**
 	 * Enable plugins with an installed Bun or magpie's download (prepared in the background), or retry a
@@ -252,6 +260,28 @@ export const useSettings = create<SettingsState>((set, get) => ({
 			set({ subagents: agents });
 		} catch {
 			set({ subagents: [] });
+		}
+	},
+	async saveSubagent(preset) {
+		try {
+			const { agents } = await getClient().request("subagents.save", { preset, cwd: get().cwd });
+			set({ subagents: agents });
+			await get().refreshSettings();
+			return true;
+		} catch (e) {
+			toast.error(t("notifications.save", { error: errorMessage(e) }));
+			return false;
+		}
+	},
+	async deleteSubagent(name) {
+		try {
+			const { agents } = await getClient().request("subagents.delete", { name, cwd: get().cwd });
+			set({ subagents: agents });
+			await get().refreshSettings();
+			return true;
+		} catch (e) {
+			toast.error(t("notifications.save", { error: errorMessage(e) }));
+			return false;
 		}
 	},
 	async updateArgonProject(patch, unset) {
@@ -424,6 +454,22 @@ export const useSettings = create<SettingsState>((set, get) => ({
 		} catch (e) {
 			toast.error(t("notifications.searchFailed", { error: errorMessage(e) }));
 			return [];
+		}
+	},
+	async getPluginDetail(name) {
+		try {
+			return await getClient().request("plugins.detail", { name });
+		} catch (e) {
+			toast.error(errorMessage(e));
+			return undefined;
+		}
+	},
+	async checkPluginUpdates() {
+		try {
+			return await getClient().request("plugins.checkUpdates", {});
+		} catch (e) {
+			toast.error(errorMessage(e));
+			return undefined;
 		}
 	},
 	async changePlugin(action, spec) {

@@ -53,6 +53,7 @@ import {
 import { patchedPaths, patchFileDiffs, planPatch } from "./apply-patch.ts";
 import { createAskExtension } from "./ask.ts";
 import { generateTitle, titleModel } from "./auto-title.ts";
+import { isReadOnlyBrowserCall } from "./browser/index.ts";
 import { createBuiltinExtensions, sessionMcpOptions } from "./builtin-extensions.ts";
 import { previewDiff, resultDiff } from "./diff-preview.ts";
 import { type ExtensionConfigStore, extensionId } from "./extension-config.ts";
@@ -167,6 +168,7 @@ export interface ExtensionSessionHost {
 		options: SpawnChildSessionOptions & {
 			parentBroker: InteractionBroker;
 			parentAllowedDomains: Set<string>;
+			parentToolPreset?: string;
 		},
 	): Promise<ChildSessionHandle>;
 	/** Release a finished subagent child session (unloaded once no client is viewing it). */
@@ -176,6 +178,7 @@ export interface ExtensionSessionHost {
 export type SubagentRuntimeOptions = SpawnChildSessionOptions & {
 	parentBroker: InteractionBroker;
 	parentAllowedDomains: Set<string>;
+	parentToolPreset?: string;
 };
 
 /** What a new session should be created from (see ManagedSession.load). */
@@ -416,6 +419,7 @@ export class ManagedSession {
 								...opts,
 								parentBroker: subagentConfig?.parentBroker ?? self.broker,
 								parentAllowedDomains: subagentConfig?.parentAllowedDomains ?? self.networkAllowedDomains,
+								parentToolPreset: subagentConfig?.parentToolPreset ?? self.appliedToolPreset.id,
 							});
 						},
 						releaseChildSession: (childId) => deps.sessionHost?.releaseSubagent?.(childId),
@@ -544,7 +548,8 @@ export class ManagedSession {
 			.getEntries()
 			.findLast((e) => e.type === "custom" && e.customType === TOOL_PRESET_ENTRY);
 		const initialPreset = resolveToolPreset(
-			entry?.type === "custom" ? (entry.data as { preset?: unknown } | null)?.preset : undefined,
+			subagentConfig?.parentToolPreset ??
+				(entry?.type === "custom" ? (entry.data as { preset?: unknown } | null)?.preset : undefined),
 			deps.settings.toolPresetFor(sessionManager.getCwd()),
 		);
 		const runtime = await createAgentSessionRuntime(createRuntime, {
@@ -577,8 +582,9 @@ export class ManagedSession {
 		if (subagentConfig) {
 			if (subagentConfig.agent.tools) {
 				const allowed = new Set(subagentConfig.agent.tools);
-				// An explicit role tool set must not lose bash/search tools just because
-				// the parent's codemode-only preset hid them during extension binding.
+				// Preserve codemode when the session uses codemode / codemode_only so pi's
+				// prepareCodemodeLoadout exposes only the allowlisted tools to scripts.
+				if (initialPreset.codemodeMode !== undefined) allowed.add("codemode");
 				managed.session.setActiveToolsByName(
 					managed.session
 						.getAllTools()
@@ -1946,9 +1952,11 @@ export class ManagedSession {
 					? !unsandboxed
 					: READ_ONLY_TOOLS.has(check.toolName)
 						? policy.canRead(safePath, check.toolName === "grep" || check.toolName === "find")
-						: (check.toolName === "write" || check.toolName === "edit" || check.toolName === "codex_imagegen") &&
-							typeof path === "string" &&
-							policy.canWrite(path);
+						: isReadOnlyBrowserCall(check.toolName, check.input)
+							? true
+							: (check.toolName === "write" || check.toolName === "edit" || check.toolName === "codex_imagegen") &&
+								typeof path === "string" &&
+								policy.canWrite(path);
 		if (safeBuiltin || (unsandboxed ? this.unsandboxedBashAllowed : this.sessionAllowedTools.has(check.toolName))) {
 			return { allow: true, waited: false };
 		}
