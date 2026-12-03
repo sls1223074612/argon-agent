@@ -7,7 +7,11 @@ import { t } from "@/i18n";
 import {
 	type AgentClient,
 	AgentClientError,
+	type AgentModeInfo,
+	type AgentPreset,
+	type AvailableToolInfo,
 	type ConnectionState,
+	type EntryTrace,
 	type EnvironmentInfo,
 	type ImageData,
 	type InteractionResponse,
@@ -22,6 +26,7 @@ import {
 	SessionMirror,
 	type SessionState,
 	type SessionSummary,
+	type SessionTreeSnapshot,
 	type ThinkingLevel,
 	type ToolPresetId,
 	type ToolPresetInfo,
@@ -71,8 +76,19 @@ interface AppState {
 	deleteSession(summary: SessionSummary): Promise<void>;
 	forkMessage(sessionId: string, itemId: string): Promise<void>;
 	switchBranch(sessionId: string, itemId: string, direction: -1 | 1): Promise<void>;
+	getSessionTree(sessionId: string): Promise<SessionTreeSnapshot | undefined>;
+	navigateSessionTree(
+		sessionId: string,
+		params: { targetId: string; toLatestLeaf?: boolean },
+	): Promise<{ cancelled: boolean; editorText?: string } | undefined>;
+	setTreeEntryLabel(sessionId: string, entryId: string, label?: string): Promise<boolean>;
+	cloneBranch(sessionId: string, leafId: string): Promise<void>;
+	getEntryTrace(sessionId: string, entryId: string): Promise<EntryTrace | null>;
 	models: ModelInfo[];
 	toolPresets: ToolPresetInfo[];
+	agentModes: AgentModeInfo[];
+	availableTools: AvailableToolInfo[];
+	presetsEnabled: boolean;
 	openingSession: boolean;
 	mcpPanelOpen: boolean;
 
@@ -82,6 +98,8 @@ interface AppState {
 	refreshSessions(): Promise<void>;
 	refreshModels(): Promise<void>;
 	refreshToolPresets(): Promise<void>;
+	savePreset(preset: AgentPreset): Promise<boolean>;
+	deletePreset(id: ToolPresetId): Promise<boolean>;
 	openSession(summary: SessionSummary): Promise<void>;
 	openSubagentSession(sessionPath: string): Promise<void>;
 	returnToParent(childSessionId: string): Promise<void>;
@@ -239,6 +257,9 @@ export const useApp = create<AppState>((set, get) => ({
 	subagentParents: {},
 	models: [],
 	toolPresets: [],
+	agentModes: [],
+	availableTools: [],
+	presetsEnabled: true,
 	openingSession: false,
 	mcpPanelOpen: false,
 
@@ -380,11 +401,45 @@ export const useApp = create<AppState>((set, get) => ({
 	async refreshToolPresets() {
 		if (!client) return;
 		try {
-			const { presets } = await client.request("toolPresets.list", {});
-			set({ toolPresets: presets });
+			const res = await client.request("presets.list", { sessionId: get().activeSessionId });
+			set({
+				toolPresets: res.presets,
+				agentModes: res.modes,
+				availableTools: res.tools,
+				presetsEnabled: res.enabled,
+			});
+		} catch {
+			try {
+				const { presets } = await client.request("toolPresets.list", {});
+				set({ toolPresets: presets, presetsEnabled: true });
+			} catch (error) {
+				// An older backend has no presets; the picker stays hidden.
+				console.warn("toolPresets.list failed", error);
+			}
+		}
+	},
+
+	async savePreset(preset) {
+		if (!client) return false;
+		try {
+			await client.request("presets.save", { preset });
+			await get().refreshToolPresets();
+			return true;
 		} catch (error) {
-			// An older backend has no presets; the picker stays hidden.
-			console.warn("toolPresets.list failed", error);
+			toast.error(t("notifications.save", { error: errorMessage(error) }));
+			return false;
+		}
+	},
+
+	async deletePreset(id) {
+		if (!client) return false;
+		try {
+			await client.request("presets.delete", { id });
+			await get().refreshToolPresets();
+			return true;
+		} catch (error) {
+			toast.error(t("notifications.save", { error: errorMessage(error) }));
+			return false;
 		}
 	},
 
@@ -632,6 +687,81 @@ export const useApp = create<AppState>((set, get) => ({
 		await getClient()
 			.request("sessions.switchBranch", { sessionId, itemId, direction })
 			.catch((e) => toast.error(errorMessage(e)));
+	},
+	async getSessionTree(sessionId) {
+		try {
+			if (sessionId === get().activeSessionId) {
+				const loaded = await activeLoadedSessionId();
+				if (!loaded) return undefined;
+				sessionId = loaded;
+			}
+			return await getClient().request("sessions.getTree", { sessionId });
+		} catch (e) {
+			toast.error(errorMessage(e));
+			return undefined;
+		}
+	},
+	async navigateSessionTree(sessionId, params) {
+		try {
+			if (sessionId === get().activeSessionId) {
+				const loaded = await activeLoadedSessionId();
+				if (!loaded) return undefined;
+				sessionId = loaded;
+			}
+			const result = await getClient().request("sessions.navigateTree", { sessionId, ...params });
+			if (!result.cancelled && result.editorText !== undefined) {
+				set((s) => ({
+					composerDrafts: { ...s.composerDrafts, [sessionId]: result.editorText! },
+				}));
+			}
+			return result;
+		} catch (e) {
+			toast.error(errorMessage(e));
+			return undefined;
+		}
+	},
+	async setTreeEntryLabel(sessionId, entryId, label) {
+		try {
+			if (sessionId === get().activeSessionId) {
+				const loaded = await activeLoadedSessionId();
+				if (!loaded) return false;
+				sessionId = loaded;
+			}
+			await getClient().request("sessions.setEntryLabel", { sessionId, entryId, label });
+			return true;
+		} catch (e) {
+			toast.error(errorMessage(e));
+			return false;
+		}
+	},
+	async cloneBranch(sessionId, leafId) {
+		try {
+			if (sessionId === get().activeSessionId) {
+				const loaded = await activeLoadedSessionId();
+				if (!loaded) return;
+				sessionId = loaded;
+			}
+			const { sessionPath } = await getClient().request("sessions.clone", { sessionId, leafId });
+			await activatePath(sessionPath);
+		} catch (e) {
+			toast.error(errorMessage(e));
+		}
+	},
+	async getEntryTrace(sessionId, entryId) {
+		try {
+			const c = getClient();
+			if (!c.hasCapability("sessions.trace")) return null;
+			if (sessionId === get().activeSessionId) {
+				const loaded = await activeLoadedSessionId();
+				if (!loaded) return null;
+				sessionId = loaded;
+			}
+			const { trace } = await c.request("sessions.getEntryTrace", { sessionId, entryId });
+			return trace;
+		} catch (e) {
+			toast.error(errorMessage(e));
+			return null;
+		}
 	},
 	async sendPrompt(text, streamingBehavior, images) {
 		try {

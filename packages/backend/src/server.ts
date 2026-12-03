@@ -35,7 +35,6 @@ import { NotFoundError, type SessionRegistry } from "./registry.ts";
 import { listenUnix, removeSocket } from "./remote/socket.ts";
 import { RequestError } from "./request-error.ts";
 import { loadTerminalSpawn, TerminalManager } from "./terminals.ts";
-
 import { findToolPreset, listToolPresets } from "./tool-presets.ts";
 
 // Keep every protocol method explicitly classified when Methods grows.
@@ -68,6 +67,9 @@ export const PACKAGE_LOCK: Record<MethodName, "exclusive" | "free"> = {
 	"files.uploadCommit": "free",
 	"files.uploadAbort": "free",
 	"toolPresets.list": "free",
+	"presets.list": "free",
+	"presets.save": "free",
+	"presets.delete": "free",
 	"tools.status": "free",
 	"tools.install": "free",
 	"tools.upload": "free",
@@ -104,6 +106,10 @@ export const PACKAGE_LOCK: Record<MethodName, "exclusive" | "free"> = {
 	"sessions.switchBranch": "exclusive",
 	"sessions.fork": "exclusive",
 	"sessions.clone": "exclusive",
+	"sessions.getTree": "exclusive",
+	"sessions.navigateTree": "exclusive",
+	"sessions.setEntryLabel": "exclusive",
+	"sessions.getEntryTrace": "exclusive",
 	"providers.list": "free",
 	"providers.accountUsage": "free",
 	"providers.checkin": "free",
@@ -112,6 +118,8 @@ export const PACKAGE_LOCK: Record<MethodName, "exclusive" | "free"> = {
 	"auth.respond": "free",
 	"auth.cancel": "free",
 	"auth.logout": "free",
+	"auth.config.get": "free",
+	"auth.config.set": "free",
 	"models.config.get": "free",
 	"models.config.set": "free",
 	"providers.save": "free",
@@ -127,6 +135,8 @@ export const PACKAGE_LOCK: Record<MethodName, "exclusive" | "free"> = {
 	"settings.get": "free",
 	"settings.update": "exclusive",
 	"settings.updateProject": "exclusive",
+	"settings.config.getText": "exclusive",
+	"settings.config.setText": "exclusive",
 	"settings.updateArgonProject": "exclusive",
 	"mcp.config.get": "exclusive",
 	"mcp.config.saveServer": "exclusive",
@@ -360,9 +370,17 @@ export function createHandlers(
 			requireWritable(params.sessionId).setThinkingLevel(params.level);
 			return empty;
 		},
-		"toolPresets.list": async () => ({ presets: listToolPresets() }),
+		"toolPresets.list": async () => ({
+			presets: typeof registry.listPresets === "function" ? registry.listPresets().presets : listToolPresets(),
+		}),
+		"presets.list": async (params) => registry.listPresets(params.sessionId),
+		"presets.save": async (params) => registry.savePreset(params.preset),
+		"presets.delete": async (params) => {
+			await registry.deletePreset(params.id);
+			return empty;
+		},
 		"sessions.setToolPreset": async (params) => {
-			const preset = findToolPreset(params.preset);
+			const preset = findToolPreset(params.preset, registry.presetStore);
 			if (!preset) throw new RequestError("bad_request", "Unknown tool preset");
 			requireWritable(params.sessionId).setToolPreset(preset);
 			return empty;
@@ -430,8 +448,19 @@ export function createHandlers(
 		},
 		"sessions.clone": async (params) => {
 			requireWritable(params.sessionId);
-			return registry.clone(params.sessionId);
+			return registry.clone(params.sessionId, params.leafId);
 		},
+		"sessions.getTree": async (params) => registry.require(params.sessionId).getTree(),
+		"sessions.navigateTree": async (params) => requireWritable(params.sessionId).navigateToEntry(params),
+		"sessions.setEntryLabel": async (params) => {
+			requireWritable(params.sessionId).setEntryLabel(params.entryId, params.label);
+			return empty;
+		},
+		"sessions.getEntryTrace": async (params) => ({
+			trace: registry.require(params.sessionId).getEntryTrace(params.entryId),
+		}),
+		"auth.config.get": async () => registry.readAuthText(),
+		"auth.config.set": ({ text, version }) => registry.writeAuthText(text, version),
 		"models.config.get": () => registry.modelsConfig.get(),
 		"models.config.set": ({ text, version }) => registry.modelsConfig.set(text, version),
 		"providers.save": async ({ id, config, create }) => {
@@ -550,6 +579,8 @@ export function createHandlers(
 			}
 			return empty;
 		},
+		"settings.config.getText": async (params) => registry.readSettingsText(params),
+		"settings.config.setText": async (params) => registry.writeSettingsText(params, params.text, params.version),
 		"projects.list": async () => ({ projects: await registry.listProjects() }),
 		"projects.update": async (params) => {
 			if (!params.cwd) throw new RequestError("bad_request", "cwd is required");
@@ -697,6 +728,8 @@ export async function startServer(registry: SessionRegistry, config: BackendConf
 						"subagents",
 						"subagents.manage",
 						"providers.account",
+						"sessions.tree",
+						"sessions.trace",
 						...optionalCapabilities,
 						...(terminals.available ? ["terminal"] : []),
 					],

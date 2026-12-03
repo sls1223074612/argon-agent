@@ -5,9 +5,12 @@ import type {
 	ProxySetting,
 	ProxyStatus,
 	ResourceSettings,
+	SettingsConfigTarget,
 } from "@argon/shared";
 import {
 	Archive,
+	Blocks,
+	FileJson,
 	FolderInput,
 	FolderTree,
 	Info,
@@ -28,11 +31,14 @@ import { AccountsSection } from "@/components/settings/AccountsSection";
 import { AgentEnvironmentRows } from "@/components/settings/AgentEnvironmentRows";
 import { ArchivedSection } from "@/components/settings/ArchivedSection";
 import { BrowserSettingsGroup } from "@/components/settings/BrowserSettingsGroup";
+import { ColorSchemeGroup } from "@/components/settings/ColorSchemePicker";
 import { DesktopUpdatesGroup } from "@/components/settings/DesktopUpdatesGroup";
 import { EnabledModelsEditor, enabledModelsSummary } from "@/components/settings/EnabledModelsEditor";
 import { ExtensionsSection } from "@/components/settings/ExtensionsSection";
 import { FontPicker } from "@/components/settings/FontPicker";
+import { SettingsJsonEditor } from "@/components/settings/ModelsJsonEditor";
 import { PluginsSection } from "@/components/settings/PluginsSection";
+import { PresetsSection } from "@/components/settings/PresetsSection";
 import { Choice, Group, Loading, Row, ScopeSwitch } from "@/components/settings/parts";
 import { SearchToolsSection } from "@/components/settings/SearchToolsSection";
 import { presetLabel } from "@/components/ToolPresetPicker";
@@ -61,6 +67,7 @@ import { useSettings } from "@/stores/settings";
 /** The dialog's own sections. Slot sections (decisions D28) sort among them by `order` (these use multiples of 10). */
 type FixedSectionId =
 	| "general"
+	| "presets"
 	| "appearance"
 	| "accounts"
 	| "plugins"
@@ -71,6 +78,7 @@ type FixedSectionId =
 	| "about";
 const FIXED_SECTIONS: { id: FixedSectionId; icon: LucideIcon; component: ComponentType }[] = [
 	{ id: "general", icon: SlidersHorizontal, component: GeneralSection },
+	{ id: "presets", icon: Blocks, component: PresetsSection },
 	{ id: "appearance", icon: Palette, component: AppearanceSection },
 	{ id: "accounts", icon: KeyRound, component: AccountsSection },
 	{ id: "plugins", icon: Store, component: PluginsSection },
@@ -440,14 +448,29 @@ function ProjectAliasGroup({ cwd }: { cwd: string }) {
 }
 
 function GeneralSection() {
+	const { t } = useTranslation();
 	const scope = useSettings((s) => s.scope);
 	const cwd = useSettings((s) => s.cwd);
+	const [jsonOpen, setJsonOpen] = useState(false);
+	const target: SettingsConfigTarget = scope === "project" && cwd ? { scope: "project", cwd } : { scope: "global" };
 	return (
 		<>
 			<ScopeSwitch />
+			<div className="mb-4 flex justify-end">
+				<Button variant="ghost" size="sm" onClick={() => setJsonOpen(true)} title={t("settings.general.editJsonHint")}>
+					<FileJson />
+					settings.json
+				</Button>
+			</div>
 			{scope === "project" && cwd && <ProjectAliasGroup cwd={cwd} />}
 			{scope === "project" && <ProjectScopeNote />}
 			<GeneralDefaults />
+			<SettingsJsonEditor
+				open={jsonOpen}
+				onOpenChange={setJsonOpen}
+				target={target}
+				onSaved={() => void useSettings.getState().refreshSettings()}
+			/>
 		</>
 	);
 }
@@ -458,68 +481,78 @@ function AppearanceSection() {
 	const theme = useThemePreference();
 	const processFold = useProcessFold();
 	return (
-		<Group title={t("settings.general.appearance")}>
-			<Row label={t("settings.general.language")}>
-				<Choice<LanguagePreference>
-					ariaLabel={t("settings.general.language")}
-					value={preference}
-					options={[
-						{ value: "system", label: t("settings.general.systemLanguage") },
-						{ value: "en", label: t("settings.general.english") },
-						{ value: "zh-CN", label: t("settings.general.simplifiedChinese") },
-					]}
-					onChange={(value) => {
-						setPreference(value);
-						void setLanguagePreference(value);
-					}}
-				/>
-			</Row>
-			<Row label={t("settings.general.theme")}>
-				<Choice<ThemePreference>
-					ariaLabel={t("settings.general.theme")}
-					value={theme}
-					options={[
-						{ value: "system", label: t("settings.general.themeSystem") },
-						{ value: "light", label: t("settings.general.themeLight") },
-						{ value: "dark", label: t("settings.general.themeDark") },
-					]}
-					onChange={setThemePreference}
-				/>
-			</Row>
-			<Row
-				label={t("settings.general.processFold")}
-				description={t(`settings.general.processFoldDescription.${processFold}`)}
-			>
-				<Choice<ProcessFold>
-					ariaLabel={t("settings.general.processFold")}
-					value={processFold}
-					options={[
-						{ value: "auto", label: t("settings.general.processFoldAuto") },
-						{ value: "expanded", label: t("settings.general.processFoldExpanded") },
-						{ value: "collapsed", label: t("settings.general.processFoldCollapsed") },
-					]}
-					onChange={setProcessFold}
-				/>
-			</Row>
-			{(["ui", "content", "code"] as const).map((role) => (
-				<Row
-					key={role}
-					label={t(`settings.general.font.${role}`)}
-					description={t(`settings.general.fontDescription.${role}`)}
-				>
-					<FontInput role={role} />
+		<>
+			<Group title={t("settings.general.appearance")}>
+				<Row label={t("settings.general.language")}>
+					<Choice<LanguagePreference>
+						ariaLabel={t("settings.general.language")}
+						value={preference}
+						options={[
+							{ value: "system", label: t("settings.general.systemLanguage") },
+							{ value: "en", label: t("settings.general.english") },
+							{ value: "zh-CN", label: t("settings.general.simplifiedChinese") },
+						]}
+						onChange={(value) => {
+							setPreference(value);
+							void setLanguagePreference(value);
+						}}
+					/>
 				</Row>
-			))}
-		</Group>
+				<Row label={t("settings.general.theme")}>
+					<Choice<ThemePreference>
+						ariaLabel={t("settings.general.theme")}
+						value={theme}
+						options={[
+							{ value: "system", label: t("settings.general.themeSystem") },
+							{ value: "light", label: t("settings.general.themeLight") },
+							{ value: "dark", label: t("settings.general.themeDark") },
+						]}
+						onChange={setThemePreference}
+					/>
+				</Row>
+				<Row
+					label={t("settings.general.processFold")}
+					description={t(`settings.general.processFoldDescription.${processFold}`)}
+				>
+					<Choice<ProcessFold>
+						ariaLabel={t("settings.general.processFold")}
+						value={processFold}
+						options={[
+							{ value: "auto", label: t("settings.general.processFoldAuto") },
+							{ value: "expanded", label: t("settings.general.processFoldExpanded") },
+							{ value: "collapsed", label: t("settings.general.processFoldCollapsed") },
+						]}
+						onChange={setProcessFold}
+					/>
+				</Row>
+				{(["ui", "content", "code"] as const).map((role) => (
+					<Row
+						key={role}
+						label={t(`settings.general.font.${role}`)}
+						description={t(`settings.general.fontDescription.${role}`)}
+					>
+						<FontInput role={role} />
+					</Row>
+				))}
+			</Group>
+			<ColorSchemeGroup />
+		</>
 	);
 }
 
 function GeneralDefaults() {
 	const { t } = useTranslation();
+	const scope = useSettings((s) => s.scope);
 	const { project, values: pi, update } = useScopedPi();
 	const updatePi = useSettings((s) => s.updatePi);
-	if (!pi) return <Loading />;
+	const argon = useSettings((s) => s.settings?.argon);
+	const argonProject = useSettings((s) => s.settings?.argonProject);
+	const updateArgon = useSettings((s) => s.updateArgon);
+	const updateArgonProject = useSettings((s) => s.updateArgonProject);
+	const presets = useApp((s) => s.toolPresets);
+	if (!pi || !argon) return <Loading />;
 	const global = project === undefined;
+	const isProject = scope === "project";
 	const queueModes = [
 		{ value: "one-at-a-time", label: t("settings.general.oneAtATime") },
 		{ value: "all", label: t("settings.general.allAtOnce") },
@@ -555,6 +588,23 @@ function GeneralDefaults() {
 				</ScopedRow>
 			</Group>
 			<Group title={t("settings.general.conversation")}>
+				{argon.presetsEnabled !== false && (
+					<OverrideRow
+						label={t("settings.general.toolPreset")}
+						description={t("settings.general.toolPresetDescription")}
+						isSet={isProject && argonProject?.toolPreset !== undefined}
+						onReset={() => void updateArgonProject({}, ["toolPreset"])}
+					>
+						<Choice
+							ariaLabel={t("settings.general.toolPreset")}
+							value={(isProject ? argonProject?.toolPreset : undefined) ?? argon.defaultToolPreset}
+							options={presets.map((preset) => ({ value: preset.id, label: presetLabel(preset.id, presets, t) }))}
+							onChange={(toolPreset) =>
+								void (isProject ? updateArgonProject({ toolPreset }) : updateArgon({ defaultToolPreset: toolPreset }))
+							}
+						/>
+					</OverrideRow>
+				)}
 				<ScopedRow
 					settingKey="steeringMode"
 					label={t("settings.general.steering")}
@@ -847,7 +897,6 @@ function PermissionsSection() {
 	const scope = useSettings((s) => s.scope);
 	const argonProject = useSettings((s) => s.settings?.argonProject);
 	const updateArgonProject = useSettings((s) => s.updateArgonProject);
-	const presets = useApp((s) => s.toolPresets);
 	const sandbox = useApp((s) => s.environment?.sandbox);
 	if (!argon) return <Loading />;
 	const project = scope === "project";
@@ -884,20 +933,6 @@ function PermissionsSection() {
 		<>
 			<ScopeSwitch />
 			<Group title={t("settings.permissions.defaults")}>
-				<OverrideRow
-					label={t("settings.general.toolPreset")}
-					description={t("settings.general.toolPresetDescription")}
-					isSet={project && argonProject?.toolPreset !== undefined}
-					onReset={() => void updateArgonProject({}, ["toolPreset"])}
-				>
-					<Choice
-						value={(project ? argonProject?.toolPreset : undefined) ?? argon.defaultToolPreset}
-						options={presets.map((preset) => ({ value: preset.id, label: presetLabel(preset.id, presets, t) }))}
-						onChange={(toolPreset) =>
-							void (project ? updateArgonProject({ toolPreset }) : updateArgon({ defaultToolPreset: toolPreset }))
-						}
-					/>
-				</OverrideRow>
 				<OverrideRow
 					label={t("settings.permissions.defaultMode")}
 					description={

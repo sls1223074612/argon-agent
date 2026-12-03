@@ -43,6 +43,9 @@
 
 - [x] 会话重命名、删除或归档，以及搜索（支持内联重命名、删除文件及侧栏搜索。归档用 `sessions.setArchived`，记在 `$ARGON_HOME/session-prefs.json`，pi 没有归档概念；已归档的会话不在侧栏显示，统一在“设置 → 已归档的会话”里按项目列出，可搜索、打开、取消归档或删除）
 - [x] 会话树：分叉（fork）、在分支间导航（`navigateTree`）、克隆（用户消息可分叉并带入草稿，可切换同级分支或复制当前分支。）
+- [x] 会话树导图（一期）：主内容区自上而下导图（Turn 折叠 + 分叉/里程碑拆开 + 步骤下钻）、路径高亮、右侧详情预览与跳转/分叉/书签/克隆操作，预留 Request Inspector 扩展口，见 [session-tree.md](session-tree.md)
+- [x] 会话树请求检查器（二期）：按 `entryId` 旁路记录 `before_provider_request` / `after_provider_response` 载荷与上下文增量，接入详情面板 Request Tab
+- [ ] 会话树后续增强：带总结切回分支（Summarize & Jump，`sessions.navigateTree { summarize, customInstructions }`）、导图内节点筛选与搜索、Trace 多 Provider 实测与磁盘保留/清理策略、消息 `< 1/2 >` 分支切换器旁直达会话树并聚焦节点
 - [x] 支持扩展发起的 `newSession` / `fork` / `switchSession`（当前会话收到扩展请求后自动打开目标会话。）
 - [x] 自动生成会话标题（首轮结束后由后端生成标题。）
 - [x] 自动标题失败恢复：后续正常结束的轮次允许重试，每次加载最多尝试 3 次；防止并发请求，失败记录 warn 日志，保留已有名称。
@@ -244,6 +247,17 @@
 - [ ] 各类型的显示细节（按需）：read 内容语法高亮；search 结果做成列表；MCP 工具标题带上服务器名（可用 `source` 或命名空间）；按需注册第一个“来源 + 工具名”覆盖渲染器
 - [ ] pi-codex-conversion 的预设（Structured、Code、TS Notebook、VM Code）：设计上已预留，暂不实现；先按 [tool-modes-comparison.md](tool-modes-comparison.md) 的计划与 pi 传统模式、codemode 做对比
 - 已知限制：重新打开会话后看不到子调用的输出（pi 只记录名字、参数、状态、耗时，不记录结果）；diff 已由 `argon-nested-diffs` 保存
+
+## 用户自定义预设（设计见 decisions D29）
+
+- [x] 1. 协议：`AgentPreset` / `ModePromptSlot` 类型，`presets.save` / `presets.delete`，预设系统总开关，`ToolPresetInfo` 加可选的 `mode` / `owner` / `unsandboxed`（不升版本）；旧的 `defaultToolPreset` / `argon.tool_preset` 迁移到新 id
+- [x] 2. backend 预设存储：内置预设只读，用户预设存 `$ARGON_HOME`；优先级沿用会话 > 项目 > 全局；全局关闭时跳过预设管理并隐藏前端切换器
+- [x] 3. 模式注册：`argon:mode:register` 事件通道（含 `promptSlots`）和 `activate` / `deactivate`；传统 / codemode / codemode only 改走这个接口
+- [x] 4. 单一所有者：模式声明 `ownsTools`（或 `promptSlots` 为空）时，跳过预设校正和 apply-patch 切换；"由扩展接管"选项供未声明约定的扩展使用
+- [x] 5. 提示词：Argon inline extension 在 `before_agent_start` 按模式声明的 `promptSlots` 修改 `systemPromptOptions`（`customPrompt` / `appendSystemPrompt` / `sections`）；高级模式用 `forceSystemPrompt` 加模板变量
+- [x] 6. 工具选择与设置页：按来源分组选工具（替代型工具 `defaultActive: false`，无会话时兜底并保留未加载工具名），按模式渲染提示词槽位，扩展接管的模式标"未隔离"
+- [ ] 7. 子代理预设与主预设合并成同一套 schema（支持 `mode: "inherit"`）；D17 的 apply-patch 切换改成内置 GPT 预设的 `match` 规则（仅新建会话自动匹配，中途切模型只提示）
+- [ ] 待定：`deactivate` 的清理约定；提示词模板变量清单
 
 ## 对话界面打磨（设计见 decisions D21）
 

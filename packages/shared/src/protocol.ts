@@ -48,6 +48,11 @@ export const MIN_PROTOCOL_VERSION = 2;
  * - "subagents.manage": creating, editing, and deleting/resetting user subagent presets (`subagents.save`, `subagents.delete`).
  * - "providers.account": plugin provider account usage/quota reads (`providers.accountUsage`) and
  *   daily check-ins (`providers.checkin`), plus `ProviderInfo.accountFeatures`.
+ * - "sessions.tree": visual session tree inspection, navigation (`sessions.getTree`,
+ *   `sessions.navigateTree`), entry bookmarking (`sessions.setEntryLabel`), and cloning from a
+ *   specific leaf (`sessions.clone { leafId }`).
+ * - "sessions.trace": per-LLM-call HTTP request/response trace inspection (`sessions.getEntryTrace`,
+ *   `SessionTreeStep.hasTrace`).
  */
 export type Capability =
 	| "packages.manage"
@@ -65,7 +70,9 @@ export type Capability =
 	| "ui.extensions.global"
 	| "subagents"
 	| "subagents.manage"
-	| "providers.account";
+	| "providers.account"
+	| "sessions.tree"
+	| "sessions.trace";
 
 // ---------------------------------------------------------------------------
 // Domain types
@@ -450,6 +457,7 @@ export interface McpConfigFile {
 
 /** A config location: the global file, or a project's (`cwd` required). */
 export type McpConfigTarget = { scope: "global" } | { scope: "project"; cwd: string };
+export type SettingsConfigTarget = { scope: "global" } | { scope: "project"; cwd: string };
 
 // --- Argon's private per-project settings (decisions D16) ---
 
@@ -507,6 +515,102 @@ export interface BranchPoint {
 	/** 0-based position among the sibling user messages, oldest first. */
 	index: number;
 	count: number;
+}
+
+export type SessionTreeStepKind = "user" | "llm_call" | "tool_result" | "compaction" | "branch_summary" | "custom";
+
+/** One granular entry inside a folded SessionTreeNode (1:1 with a raw session entry). */
+export interface SessionTreeStep {
+	entryId: string;
+	kind: SessionTreeStepKind;
+	timestamp: number;
+	label?: string;
+	preview: string;
+	fullText?: string;
+	model?: string;
+	toolNames?: string[];
+	toolCallCount?: number;
+	isError?: boolean;
+	aborted?: boolean;
+	usage?: UsageInfo;
+	/** Reserved for Phase 2 Request/Trace Inspector. */
+	hasTrace?: boolean;
+}
+
+export type SessionTreeNodeKind = "turn" | "compaction" | "branch_summary" | "entry";
+
+/** Projected visual node in the session tree (a folded turn, a branch split, or a milestone). */
+export interface SessionTreeNode {
+	id: string;
+	parentId: string | null;
+	childIds: string[];
+	kind: SessionTreeNodeKind;
+	entryIds: string[];
+	headEntryId: string;
+	tailEntryId: string;
+	userEntryId?: string;
+	timestamp: number;
+	label?: string;
+	userPreview?: string;
+	assistantPreview?: string;
+	toolCallCount: number;
+	llmCallCount: number;
+	model?: string;
+	totalUsage?: UsageInfo;
+	isError?: boolean;
+	aborted?: boolean;
+	steps: SessionTreeStep[];
+	isOnActivePath: boolean;
+	isActiveLeaf: boolean;
+}
+
+export interface SessionTreeSnapshot {
+	sessionId: string;
+	activeLeafId: string | null;
+	rootIds: string[];
+	nodes: SessionTreeNode[];
+	branchCount: number;
+}
+
+export interface TraceContextMessage {
+	index: number;
+	role: string;
+	preview: string;
+	fullText?: string;
+	chars: number;
+	toolNames?: string[];
+	isNew: boolean;
+}
+
+export interface TraceToolSummary {
+	name: string;
+	description?: string;
+	schemaChars: number;
+}
+
+export interface TraceSizeBreakdown {
+	systemChars: number;
+	toolsChars: number;
+	historyChars: number;
+	newMessagesChars: number;
+	totalChars: number;
+}
+
+/** Captured model request/response trace for one `llm_call` session entry (`sessions.trace`). */
+export interface EntryTrace {
+	entryId: string;
+	timestamp: number;
+	provider?: string;
+	model?: string;
+	status?: number;
+	responseHeaders?: Record<string, string>;
+	usage?: UsageInfo;
+	systemPrompt?: string;
+	tools: TraceToolSummary[];
+	contextMessages: TraceContextMessage[];
+	breakdown: TraceSizeBreakdown;
+	payloadJson?: string;
+	payloadTruncated?: boolean;
 }
 
 /** Per-environment project preferences, stored on the backend. */
@@ -990,8 +1094,10 @@ export interface ArgonSettings {
 	permissions: { defaultMode: PermissionMode; rules: PermissionRule[] };
 	/** OS sandbox policy (decisions D15); used in "ask" mode where the sandbox is supported. */
 	sandbox: { allowedDomains: string[] };
-	/** Tool preset for new sessions (decisions D13). */
+	/** Tool preset for new sessions (decisions D13, D29). */
 	defaultToolPreset: ToolPresetId;
+	/** Whether Argon's built-in preset system is enabled. Default true; when false, Argon leaves tools and prompt to pi / extensions (decisions D29). */
+	presetsEnabled?: boolean;
 	/**
 	 * Agent environment source for resident services (applies on the next service start). Absent from
 	 * older backends; current ones always return it (default `{ mode: "login" }`). The desktop's built-in
@@ -1010,17 +1116,89 @@ export interface ArgonSettings {
 }
 
 /**
- * A tool preset (decisions D13): which tools the model gets and how they are presented. Ids are open
- * strings so the backend can add presets; frontends label known ids and fall back to `label`.
- * Built-in ids: "classic" (separate tools), "codemode" (codemode alongside them), "codemode_only".
+ * A tool/agent preset (decisions D13, D29): mode + prompt + tool selection. Ids are open
+ * strings so the backend and users can add presets; frontends label known built-in ids and fall back to `label`.
+ * Built-in ids: "classic", "codemode", "codemode_only", "passthrough".
  */
 export type ToolPresetId = string;
 
-export interface ToolPresetInfo {
-	id: ToolPresetId;
-	/** English fallback label. */
+/** A customizable prompt slot declared by a mode (decisions D29). */
+export interface ModePromptSlot {
+	id: string;
+	label: string;
+	description?: string;
+	target: "customPrompt" | "append" | { section: string };
+	defaultText?: string;
+}
+
+/** A mode registered by Argon or an extension via `argon:mode:register` (decisions D29). */
+export interface AgentModeInfo {
+	id: string;
 	label: string;
 	description: string;
+	builtin?: boolean;
+	requiredTools?: string[];
+	ownsTools?: boolean;
+	promptSlots: ModePromptSlot[];
+	allowForcePrompt?: boolean;
+	unsandboxed?: boolean;
+}
+
+export interface AgentPresetPrompt {
+	/** Text overrides keyed by `ModePromptSlot.id`. */
+	slots?: Record<string, string>;
+	/** Advanced: full system prompt replacement (`forceSystemPrompt`), supporting template variables. */
+	force?: string;
+}
+
+export interface AgentPresetTools {
+	/** Extra tools to enable on top of the baseline active set and mode's requiredTools. */
+	include?: string[];
+	/** Tools to remove from the active set. */
+	exclude?: string[];
+}
+
+export interface AgentPresetMatch {
+	/** Provider ids (e.g. "openai", "openai-codex"). */
+	providers?: string[];
+	/** Model patterns (supports `*` wildcards, matched against `provider/id` or `id`). */
+	models?: string[];
+}
+
+/** Stored / editable user preset definition (decisions D29). */
+export interface AgentPreset {
+	id: ToolPresetId;
+	name: string;
+	description?: string;
+	mode: string;
+	prompt?: AgentPresetPrompt;
+	tools?: AgentPresetTools;
+	match?: AgentPresetMatch;
+}
+
+/** Metadata of a tool registered in the backend, used by the preset editor's tool picker. */
+export interface AvailableToolInfo {
+	name: string;
+	label?: string;
+	description: string;
+	source: string;
+	exposure?: "direct" | "model-only" | "codemode" | "deferred" | "hidden";
+	namespace?: string;
+	defaultActive?: boolean;
+}
+
+export interface ToolPresetInfo {
+	id: ToolPresetId;
+	/** Display label (English fallback for built-ins, user-chosen name for custom presets). */
+	label: string;
+	description: string;
+	builtin?: boolean;
+	mode?: string;
+	owner?: "argon" | "extension";
+	unsandboxed?: boolean;
+	prompt?: AgentPresetPrompt;
+	tools?: AgentPresetTools;
+	match?: AgentPresetMatch;
 }
 
 export interface StatusEntry {
@@ -1639,6 +1817,18 @@ export interface Methods {
 	/** Takes effect at the next turn boundary; changing tools resets the prompt cache once. */
 	"sessions.setToolPreset": { params: { sessionId: string; preset: ToolPresetId }; result: Record<string, never> };
 	"toolPresets.list": { params: Record<string, never>; result: { presets: ToolPresetInfo[] } };
+	/** Full preset catalog: built-in + user presets, registered modes, available tools, and global switch (D29). */
+	"presets.list": {
+		params: { sessionId?: string };
+		result: {
+			presets: ToolPresetInfo[];
+			modes: AgentModeInfo[];
+			tools: AvailableToolInfo[];
+			enabled: boolean;
+		};
+	};
+	"presets.save": { params: { preset: AgentPreset }; result: { preset: ToolPresetInfo } };
+	"presets.delete": { params: { id: ToolPresetId }; result: Record<string, never> };
 	"sessions.rename": { params: { sessionId: string; name: string }; result: Record<string, never> };
 	/** `exposure` is required for the "exposure" action. Resolves when the action finished or started in the background. */
 	"sessions.mcpAction": {
@@ -1678,8 +1868,32 @@ export interface Methods {
 	 * sessions.open) and the message text, for the composer.
 	 */
 	"sessions.fork": { params: { sessionId: string; itemId: string }; result: { sessionPath: string; text: string } };
-	/** New session with a copy of the current branch (pi's /clone). */
-	"sessions.clone": { params: { sessionId: string }; result: { sessionPath: string } };
+	/** New session with a copy of the current branch (or ending at `leafId`). */
+	"sessions.clone": { params: { sessionId: string; leafId?: string }; result: { sessionPath: string } };
+	/** Projected session tree for the visual mind-map view (`sessions.tree` capability). */
+	"sessions.getTree": { params: { sessionId: string }; result: SessionTreeSnapshot };
+	/** Navigate the session tree to `targetId` (or its latest leaf when `toLatestLeaf` is true). Idle sessions only. */
+	"sessions.navigateTree": {
+		params: {
+			sessionId: string;
+			targetId: string;
+			toLatestLeaf?: boolean;
+			summarize?: boolean;
+			customInstructions?: string;
+			label?: string;
+		};
+		result: { cancelled: boolean; editorText?: string; activeLeafId: string | null };
+	};
+	/** Set or clear a bookmark label on a session entry (`sessions.tree` capability). */
+	"sessions.setEntryLabel": {
+		params: { sessionId: string; entryId: string; label?: string };
+		result: Record<string, never>;
+	};
+	/** Fetch the captured LLM request/response trace for a session entry (`sessions.trace` capability). */
+	"sessions.getEntryTrace": {
+		params: { sessionId: string; entryId: string };
+		result: { trace: EntryTrace | null };
+	};
 	"providers.list": { params: Record<string, never>; result: { providers: ProviderInfo[] } };
 	/** Read plan, quota windows, resets and credits of a signed-in plugin provider (`providers.account`). */
 	"providers.accountUsage": { params: { providerId: string }; result: { usage: ProviderAccountUsage } };
@@ -1692,6 +1906,19 @@ export interface Methods {
 	"auth.respond": { params: { flowId: string; promptId: string; value: string }; result: { accepted: boolean } };
 	"auth.cancel": { params: { flowId: string }; result: Record<string, never> };
 	"auth.logout": { params: { providerId: string }; result: Record<string, never> };
+	/**
+	 * auth.json as text, for the raw editor (`text` is "" when the file does not exist).
+	 * `version` identifies the content (pass it back to `auth.config.set`).
+	 */
+	"auth.config.get": {
+		params: Record<string, never>;
+		result: { path: string; text: string; version: string; error?: string };
+	};
+	/**
+	 * Replace auth.json. Rejected (bad_request) when it is not a valid JSON object, and
+	 * (conflict) when the file changed since `version` was read. Reloads auth/models.
+	 */
+	"auth.config.set": { params: { text: string; version: string }; result: { version: string } };
 	/**
 	 * models.json as text, for the raw editor. `version` identifies the content (pass it back to
 	 * `models.config.set`); `error` is pi's current problem loading it, if any.
@@ -1784,6 +2011,19 @@ export interface Methods {
 	"settings.updateProject": {
 		params: { cwd: string; set?: Partial<ProjectPiSettings>; unset?: (keyof ProjectPiSettings)[] };
 		result: Record<string, never>;
+	};
+	/** A pi settings.json (global or project) as text, for the raw editor (`text` is "" when missing). */
+	"settings.config.getText": {
+		params: SettingsConfigTarget;
+		result: { path: string; text: string; version: string; error?: string };
+	};
+	/**
+	 * Replace a pi settings.json (global or project). Rejected (bad_request) when it is not a valid
+	 * JSON object, and (conflict) when the file changed since `version` was read.
+	 */
+	"settings.config.setText": {
+		params: SettingsConfigTarget & { text: string; version: string };
+		result: { version: string };
 	};
 	/**
 	 * Set (`set`) or remove (`unset`, falling back to the global value) the project's private Argon
