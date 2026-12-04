@@ -1,5 +1,5 @@
 import type { SessionState } from "@argon/shared";
-import { ArrowUp, Paperclip, Pencil, Square, X } from "lucide-react";
+import { ArrowUp, CornerDownRight, Paperclip, Pencil, Square, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -7,11 +7,10 @@ import { AnsiBlock } from "@/components/AnsiBlock";
 import { AttachmentStrip, useAttachments } from "@/components/Attachments";
 import { ContextMeter } from "@/components/ContextMeter";
 import { ExtensionWidgets } from "@/components/ExtensionWidgets";
-import { hasMcpPanel, McpPicker } from "@/components/McpPanel";
+import { hasMcpPanel } from "@/components/McpPanel";
 import { PasteChips } from "@/components/PasteChips";
-import { ModelPicker, PermissionPicker, ThinkingPicker } from "@/components/SessionControls";
+import { ModelPicker, ThinkingPicker } from "@/components/SessionControls";
 import { SlashCompletionMenu, type Suggestion, useSlashCompletion } from "@/components/SlashCompletion";
-import { ToolPresetPicker } from "@/components/ToolPresetPicker";
 import { Button } from "@/components/ui/button";
 import { matchBuiltin } from "@/lib/builtin-commands";
 import { onComposerInsert } from "@/lib/composer-insert";
@@ -28,11 +27,13 @@ export function Composer({ session }: { session: SessionState }) {
 	const [initialDraft] = useState(() => loadDraft(environmentId, storedDraftKey));
 	const [text, setText] = useState(initialDraft.text);
 	const [sending, setSending] = useState(false);
+	const [promoting, setPromoting] = useState(false);
 	// Disconnected, or reconnected but this session is still catching up: no writes yet.
 	const connected = useApp((s) => s.connection?.status === "connected" && !s.syncingSessions[session.sessionId]);
 	const sendPrompt = useApp((s) => s.sendPrompt);
 	const abort = useApp((s) => s.abort);
 	const clearQueue = useApp((s) => s.clearQueue);
+	const steerQueue = useApp((s) => s.steerQueue);
 	const setMcpPanelOpen = useApp((s) => s.setMcpPanelOpen);
 	const compact = useApp((s) => s.compact);
 	const renameSession = useApp((s) => s.renameSession);
@@ -178,6 +179,25 @@ export function Composer({ session }: { session: SessionState }) {
 							</div>
 						))}
 					</div>
+					{session.queue.followUp.length > 0 && (
+						<Button
+							variant="ghost"
+							size="xs"
+							disabled={!connected || promoting}
+							title={t("composer.steerQueueTooltip")}
+							onClick={async () => {
+								setPromoting(true);
+								try {
+									await steerQueue();
+								} finally {
+									setPromoting(false);
+								}
+							}}
+						>
+							<CornerDownRight />
+							{t("composer.steerQueue")}
+						</Button>
+					)}
 					<Button
 						variant="ghost"
 						size="xs"
@@ -316,9 +336,6 @@ export function Composer({ session }: { session: SessionState }) {
 						>
 							<Paperclip />
 						</Button>
-						<PermissionPicker session={session} />
-						<ToolPresetPicker session={session} />
-						<McpPicker mcp={session.mcp} />
 					</div>
 					{/* Only the model name gives way when space runs out. */}
 					<div className="flex min-w-0 flex-1 items-center justify-end gap-0.5">

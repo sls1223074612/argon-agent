@@ -8,7 +8,7 @@
  */
 
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type {
 	AgentModeInfo,
 	AvailableToolInfo,
@@ -34,6 +34,7 @@ import {
 	type SessionDiagnostic,
 	type SessionEvent,
 	type SessionEventEnvelope,
+	type SessionRunOutcome,
 	type SessionSnapshot,
 	type SessionState,
 	type SessionTreeSnapshot,
@@ -250,6 +251,7 @@ export class ManagedSession {
 	private liveItemCounter = 0;
 	private currentAssistantItemId: string | undefined;
 	private firstAssistantDeltaAt: number | undefined;
+	private currentRunAssistantError = false;
 	private disposed = false;
 	private appliedProjectTrust: boolean | undefined;
 	private configReloadPending = false;
@@ -589,9 +591,9 @@ export class ManagedSession {
 					)
 				: target.kind === "subagent"
 					? target.config.resumeSessionPath
-						? SessionManager.open(target.config.resumeSessionPath)
+						? SessionManager.open(target.config.resumeSessionPath, target.config.sessionDir)
 						: SessionManager.create(target.config.cwd, target.config.sessionDir)
-					: SessionManager.open(target.sessionPath);
+					: SessionManager.open(target.sessionPath, dirname(target.sessionPath));
 		if (target.kind === "new" && target.setup) await target.setup(sessionManager);
 		const entry = sessionManager
 			.getEntries()
@@ -685,6 +687,10 @@ export class ManagedSession {
 
 	get isRunning(): boolean {
 		return this.state.status === "running";
+	}
+
+	get lastRunOutcome(): SessionRunOutcome | undefined {
+		return this.state.lastRunOutcome;
 	}
 
 	get isReadOnly(): boolean {
@@ -1150,7 +1156,7 @@ export class ManagedSession {
 		if (!leafId) return undefined;
 		const file = this.session.sessionFile;
 		if (!file) throw new Error("This session has not been saved yet");
-		const path = SessionManager.open(file).createBranchedSession(leafId);
+		const path = SessionManager.open(file, dirname(file)).createBranchedSession(leafId);
 		// pi writes a session file only once it has an assistant message; a branch without one is
 		// equivalent to a new empty session (callers create one).
 		return path && existsSync(path) ? path : undefined;
@@ -1395,11 +1401,23 @@ export class ManagedSession {
 			const namespace = tool.namespace?.name;
 			const rawSource = tool.sourceInfo?.source ?? "extension";
 			const source = namespace?.startsWith("mcp__") ? "mcp" : rawSource;
+			let parametersJson: string | undefined;
+			try {
+				if (tool.parameters && typeof tool.parameters === "object") {
+					const json = JSON.stringify(tool.parameters, null, 2);
+					parametersJson = json.length > 16_000 ? `${json.slice(0, 16_000)}\n… [truncated]` : json;
+				}
+			} catch {
+				// Extension schemas may not be JSON-serializable.
+			}
+			const sourcePath = tool.sourceInfo?.path;
 			return {
 				name: tool.name,
 				description: tool.description,
 				source,
 				exposure: tool.exposure,
+				...(parametersJson ? { parametersJson } : {}),
+				...(typeof sourcePath === "string" && sourcePath ? { sourcePath } : {}),
 				...(namespace ? { namespace } : {}),
 			};
 		});
@@ -1850,6 +1868,8 @@ export class ManagedSession {
 			"ls",
 			"apply_patch",
 			"web_run",
+			"web_search",
+			"url_context",
 			"codex_imagegen",
 			"codemode",
 		]);
@@ -2294,18 +2314,22 @@ export class ManagedSession {
 	private translate(event: AgentSessionEvent): void {
 		switch (event.type) {
 			case "agent_start":
+				this.currentRunAssistantError = false;
 				if (this.state.status !== "running") this.emit({ type: "run_started" });
 				return;
-			case "agent_settled":
+			case "agent_settled": {
 				this.currentAssistantItemId = undefined;
 				this.firstAssistantDeltaAt = undefined;
 				this.pendingTrace = undefined;
-				this.emit({ type: "run_settled", aborted: event.aborted });
+				const outcome: SessionRunOutcome = event.aborted || this.currentRunAssistantError ? "error" : "completed";
+				this.currentRunAssistantError = false;
+				this.emit({ type: "run_settled", aborted: event.aborted, outcome });
 				this.emitContextUsage();
 				this.emitBranches();
 				this.resumePendingChanges();
 				if (!event.aborted) void this.maybeNameSession();
 				return;
+			}
 			case "message_start": {
 				const message = event.message as { role: string };
 				if (message.role === "toolResult") return;
@@ -2391,7 +2415,13 @@ export class ManagedSession {
 					this.persistAssistantMetadata(event.message, timing, capture);
 				}
 				const item = this.decorateMessage(messageToItem(message, id, false, resolveToolSource, timing), event.message);
-				if (item) this.emit({ type: "item_replaced", item });
+				if (item) {
+					if (item.kind === "assistant") {
+						this.currentRunAssistantError =
+							item.stopReason === "error" || item.stopReason === "aborted" || Boolean(item.errorMessage);
+					}
+					this.emit({ type: "item_replaced", item });
+				}
 				if (message.role === "user") this.emitBranches();
 				if (message.role === "assistant") {
 					this.currentAssistantItemId = undefined;

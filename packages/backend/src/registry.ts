@@ -32,6 +32,7 @@ import {
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { AuthFlows } from "./auth-flows.ts";
+import { AutoCheckin } from "./auto-checkin.ts";
 import { refreshImagegenExposure } from "./codex-imagegen.ts";
 import { refreshWebSearchExposure } from "./codex-web-run.ts";
 import { ExtensionConfigStore } from "./extension-config.ts";
@@ -39,6 +40,7 @@ import { GitWatcher } from "./git.ts";
 import { GlobalExtensionHost } from "./global-extension-host.ts";
 import { configureHttpDispatcher, getProxyStatus } from "./http-proxy.ts";
 import { createLogger } from "./log.ts";
+import { refreshNativeWebSearchExposure, supportsNativeWebSearch } from "./web-search.ts";
 
 const log = createLogger("registry");
 
@@ -59,6 +61,7 @@ import {
 	resolveProjectTrustWithExtensions,
 } from "./project-trust.ts";
 import { RequestError } from "./request-error.ts";
+import { ResourcesStore } from "./resources.ts";
 import { sandboxFor } from "./sandbox.ts";
 import { SearchTools } from "./search-tools.ts";
 import { SessionIndex } from "./session-index.ts";
@@ -171,6 +174,7 @@ export class SessionRegistry {
 	private trustRevision = 0;
 
 	readonly magpie: MagpieHost;
+	readonly autoCheckin: AutoCheckin;
 	readonly globalExtensions: GlobalExtensionHost;
 	readonly extensionConfig: ExtensionConfigStore;
 	readonly packages: PackageManagement;
@@ -178,6 +182,7 @@ export class SessionRegistry {
 	private packageReservation = false;
 	readonly searchTools: SearchTools;
 	readonly mcpConfig: McpConfigStore;
+	readonly resources: ResourcesStore;
 	readonly modelsConfig: ModelsConfigStore;
 	readonly presetStore: PresetStore;
 	readonly auth: AuthFlows;
@@ -256,8 +261,20 @@ export class SessionRegistry {
 			modelRuntime,
 			options.argonHome,
 			(status) => this.broadcast({ type: "plugins_status", status }),
-			() => this.broadcast({ type: "providers_changed" }),
+			() => {
+				this.broadcast({ type: "providers_changed" });
+				this.autoCheckin.triggerSoon(2_000);
+			},
 		);
+		this.autoCheckin = new AutoCheckin({
+			argonHome: options.argonHome,
+			isEnabled: () => options.settings.get().autoCheckin === true,
+			listEligibleProviders: () =>
+				this.magpie.checkinProviderIds().filter((id) => this.modelRuntime.getProviderAuthStatus(id).configured),
+			checkinProvider: (providerId) => this.magpie.checkin(providerId),
+			onChanged: () => this.broadcast({ type: "providers_changed" }),
+		});
+		this.autoCheckin.start();
 		this.mcpConfig = new McpConfigStore(
 			options.agentDir,
 			(cwd) => this.isProjectTrusted(cwd),
@@ -272,6 +289,27 @@ export class SessionRegistry {
 				);
 			},
 		);
+		this.resources = new ResourcesStore(
+			options.agentDir,
+			(cwd) => this.isProjectTrusted(cwd),
+			() => [...this.sessions.values()].filter((s) => s.configRefreshPending).map((s) => s.sessionId),
+			async (target) => {
+				this.broadcast({ type: "resources_changed" });
+				const targetCwd = target.scope === "project" ? canonicalProjectPath(target.cwd) : undefined;
+				const updates = [...this.sessions.values()]
+					.filter((session) => {
+						if (!targetCwd) return true;
+						const child = relative(targetCwd, canonicalProjectPath(session.snapshot().state.cwd));
+						return child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child);
+					})
+					.map((session) => session.refreshProjectTrust(true));
+				const results = await Promise.allSettled(updates);
+				this.broadcast({ type: "resources_changed" });
+				for (const result of results) {
+					if (result.status === "rejected") log.warn("Failed to reload session after resource change", result.reason);
+				}
+			},
+		);
 		this.modelsConfig = new ModelsConfigStore(join(options.agentDir, "models.json"), modelRuntime, () =>
 			this.broadcast({ type: "providers_changed" }),
 		);
@@ -282,6 +320,11 @@ export class SessionRegistry {
 			(providerId) => this.magpie.isPluginProvider(providerId),
 			this.modelsConfig,
 			(providerId) => this.magpie.accountFeatures(providerId),
+			(providerId) => this.autoCheckin.recordFor(providerId),
+			(event) => {
+				if (event.type === "logout") this.autoCheckin.clear(event.providerId);
+				else this.autoCheckin.triggerSoon(2_000);
+			},
 		);
 		// Plugin hosts can take a few seconds; sessions do not wait for them.
 		void this.magpie.start().catch((error) => log.warn(String(error)));
@@ -368,12 +411,15 @@ export class SessionRegistry {
 		}
 		if (update.argon?.openaiFeatures !== undefined) refreshWebSearchExposure(this.options.settings);
 		if (update.argon?.openaiFeatures !== undefined) refreshImagegenExposure(this.options.settings);
+		if (update.argon?.webSearch !== undefined) refreshNativeWebSearchExposure(this.options.settings);
 		if (
 			update.argon?.gptApplyPatch !== undefined ||
 			update.argon?.openaiFeatures !== undefined ||
+			update.argon?.webSearch !== undefined ||
 			update.argon?.presetsEnabled !== undefined
 		)
 			for (const session of this.sessions.values()) session.refreshToolSet();
+		if (update.argon?.autoCheckin === true) this.autoCheckin.triggerSoon(0);
 	}
 
 	listPresets(sessionId?: string): MethodResult<"presets.list"> {
@@ -713,6 +759,7 @@ export class SessionRegistry {
 				modifiedAt: info.modified.getTime(),
 				loaded: Boolean(loaded),
 				running: loaded?.isRunning ?? false,
+				...(loaded?.lastRunOutcome ? { lastRunOutcome: loaded.lastRunOutcome } : {}),
 				pinnedAt: this.prefs.pinnedAt(info.path),
 				...(this.prefs.isArchived(info.path) ? { archived: true } : {}),
 			});
@@ -736,6 +783,7 @@ export class SessionRegistry {
 				modifiedAt: session.createdAt,
 				loaded: true,
 				running: session.isRunning,
+				...(session.lastRunOutcome ? { lastRunOutcome: session.lastRunOutcome } : {}),
 				pinnedAt: session.sessionPath ? this.prefs.pinnedAt(session.sessionPath) : undefined,
 				...(session.sessionPath && this.prefs.isArchived(session.sessionPath) ? { archived: true } : {}),
 			});
@@ -828,6 +876,7 @@ export class SessionRegistry {
 			name: model.name ?? model.id,
 			reasoning: Boolean(model.reasoning),
 			contextWindow: model.contextWindow,
+			webSearch: supportsNativeWebSearch(model),
 		}));
 		if (!cwd) return { models };
 		const settings = SettingsManager.create(cwd, this.options.agentDir, {
@@ -865,6 +914,7 @@ export class SessionRegistry {
 		this.releasableSubagents.clear();
 		await Promise.allSettled(sessions.map((s) => s.dispose()));
 		this.auth.dispose();
+		this.autoCheckin.dispose();
 		await this.magpie.dispose().catch(() => undefined);
 		await this.modelRuntime.settleCredentialWrites().catch(() => undefined);
 	}

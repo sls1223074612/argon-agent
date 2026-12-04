@@ -45,6 +45,9 @@
 - [x] 会话树：分叉（fork）、在分支间导航（`navigateTree`）、克隆（用户消息可分叉并带入草稿，可切换同级分支或复制当前分支。）
 - [x] 会话树导图（一期）：主内容区自上而下导图（Turn 折叠 + 分叉/里程碑拆开 + 步骤下钻）、路径高亮、右侧详情预览与跳转/分叉/书签/克隆操作，预留 Request Inspector 扩展口，见 [session-tree.md](session-tree.md)
 - [x] 会话树请求检查器（二期）：按 `entryId` 旁路记录 `before_provider_request` / `after_provider_response` 载荷与上下文增量，接入详情面板 Request Tab
+- [x] 会话树详情（三期）：步骤按 LLM 调用分组，工具调用与结果配对展示；工具调用详情含工具描述/参数 schema（优先取该次请求的 trace，缺失时用当前注册信息与注册来源）、调用参数、返回给模型的结果、结构化 details、嵌套调用；LLM 调用详情含思考、停止原因、耗时
+- [x] 会话树详情面板拆为 概览 / 步骤 / 上下文 / 原始请求 四个 tab；上下文页仿 Claude Code：按窗口占比显示用量，分系统提示词、内置/扩展/MCP 工具、消息、本次新增、可用空间，可展开看每个工具和消息的估算 token，并列出未随请求发送的工具（token 按字符比例折算服务商报告的总量）
+- [ ] 会话树上下文页二期：显示自动压缩阈值与预留；系统提示词按来源细分（基础 / AGENTS.md 等上下文文件 / Skills / 扩展追加），需要 backend 在组装时记录分段
 - [ ] 会话树后续增强：带总结切回分支（Summarize & Jump，`sessions.navigateTree { summarize, customInstructions }`）、导图内节点筛选与搜索、Trace 多 Provider 实测与磁盘保留/清理策略、消息 `< 1/2 >` 分支切换器旁直达会话树并聚焦节点
 - [x] 支持扩展发起的 `newSession` / `fork` / `switchSession`（当前会话收到扩展请求后自动打开目标会话。）
 - [x] 自动生成会话标题（首轮结束后由后端生成标题。）
@@ -85,6 +88,7 @@
 - [x] 项目信任（project trust）流程：信任未决的项目先按不信任加载，对话区顶部横幅询问（信任 / 信任上级目录 / 仅本次 / 不信任），顶栏盾牌图标可随时更改；`projects.setTrust` 会重新加载受影响的会话（运行中的等本轮结束）。见 decisions D11
 - [x] 在 GUI 中展示扩展加载诊断（diagnostics）和扩展错误：`SessionState.diagnostics`，顶栏警告图标显示数量，弹层列出来源、信息和路径
 - [x] 更丰富地渲染扩展 widget：`SessionState.widgets` 记录 key、行和位置（输入框上方或下方），组件型 widget 由 backend 以 100 列无头渲染成文本（剥离 ANSI，`requestRender` 时重绘）；`setWorkingMessage` 替换“正在处理”提示
+- [x] pi 原生资源管理（设置 → 技能与资源）：支持全局（`$ARGON_HOME/agent`）与项目（`<cwd>`）作用域下 `AGENTS.md` / `CLAUDE.md` 上下文文件链查看、创建、编辑与删除（上级目录只读），Skills（含 `.agents/skills` 与扩展包来源）和 Prompt Templates 的新建、编辑、启停（写 pi `settings.json`）与删除，变更后自动重载受影响会话并支持按后端 `resources.manage` 能力协商降级
 
 ### 质量
 
@@ -407,6 +411,7 @@
 - [x] 社区插件开关：设置 → 插件 里启用/停用，首次启用时下载 Bun（进度、失败 URL、换源重试）；下载源可选 GitHub / npmmirror / npmmirror CDN / 自定义 HTTPS 地址，`ARGON_BUN_MIRROR` 可在 backend 固定；保留 SHA-256 校验。可选用 backend 机器上已安装的兼容 Bun（≥ 1.3.14）而不下载。依赖 magpie-pi 0.3.2（`prepareBun` / `bunReady` / `findBun`）。
 - [x] 社区插件账号详情与签到：magpie-pi 0.3.4 暴露插件的 `auth.usage` / `auth.checkin`（嵌入接口 + `/magpie-account` 命令，无需本地补丁）；Argon 增加 `providers.account` 能力与 `providers.accountUsage` / `providers.checkin`，设置 → 提供方 对已登录插件提供方展示套餐、额度窗口/进度、重置倒计时、积分余额及每日签到按钮（退出登录后即拒绝访问，不绕过 pi 登录态）。
 
+- [x] 升级 pi 到 1.8.0（2026-12-04）：补丁涉及的文件与 1.7.0 逐字节相同，只改文件名；pi-agent-core 与 pi-tui 的 SettingsList / SelectList 未变。1.8.0 的 `SessionManager.open(path)` 不传 `sessionDir` 时，`/new`、`/fork`、`/clone` 改用 cwd 的默认目录，`managed-session.ts` 的三处 `open` 显式传入原文件目录（subagent 传它的 sessionDir），保持新文件与源文件同目录。lockfile 需先删掉旧的 pi 条目，否则会留下 1.7.0。`npm run smoke`（openai-codex/gpt-6-luna，临时 ARGON_HOME）与 TUI 示例冒烟通过
 - [x] 升级 pi 到 1.7.0：补丁原样可用；`magpie-pi` 的 peer 依赖钉在 `~1.6.0`，会让 npm 再装一份 1.6.1 并把补丁打在旧的那份上，根 `package.json` 用 `overrides` 统一到 1.7.0
 - [x] `npm run smoke` 的 "Write diff" 步骤还在读 D17 之前的 `ToolCallState.diff`，GPT 模型下也不会用 write：改为检查 `diffs`，并接受 write 或 apply_patch
 - [ ] `scripts/*.ts` 不在任何 typecheck 里（tsx 直接运行），协议改字段时冒烟脚本不会报错，上面的 `diff` → `diffs` 就是这样漏掉的

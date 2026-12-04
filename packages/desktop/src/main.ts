@@ -56,6 +56,7 @@ let child: Electron.UtilityProcess | undefined;
 let window: BrowserWindow | undefined;
 let tray: Tray | undefined;
 let quitRequested = false;
+let stopUpdateChecks: (() => void) | undefined;
 let quitting = false;
 let installingUpdate = false;
 let stopped = false;
@@ -312,9 +313,9 @@ const integratedChrome = process.platform === "darwin" || process.platform === "
 const windowMaterial =
 	process.platform === "darwin" || (process.platform === "win32" && Number(release().split(".")[2] ?? 0) >= 22621);
 const overlayColors = () => ({
-	color: nativeTheme.shouldUseDarkColors ? "#0a0a0a" : "#ffffff",
+	color: "#00000000",
 	symbolColor: nativeTheme.shouldUseDarkColors ? "#eeeeee" : "#202020",
-	height: 48,
+	height: 47,
 });
 nativeTheme.on("updated", () => {
 	if (process.platform === "win32" && window && !window.isDestroyed()) window.setTitleBarOverlay(overlayColors());
@@ -652,6 +653,8 @@ async function createNativeAutoUpdater(): Promise<NativeAutoUpdater | undefined>
 
 app.on("before-quit", (event) => {
 	quitRequested = true;
+	stopUpdateChecks?.();
+	stopUpdateChecks = undefined;
 	const needsGatewayClose = Boolean(gateway && !gatewayClosed);
 	const needsChildStop = Boolean(child && !stopped);
 	const needsSshCleanup = Boolean((sshAskpass || catalog) && !sshCleanupDone);
@@ -919,8 +922,9 @@ void app
 		if (!quitRequested) {
 			if (localMode === "embedded") startBackend();
 			else await loadWindow();
-			if (!process.env.ARGON_DESKTOP_SMOKE && updater.autoCheck()) {
-				void updater.check().catch(() => {});
+			if (!process.env.ARGON_DESKTOP_SMOKE) {
+				stopUpdateChecks = updater.startPeriodicChecks();
+				if (updater.autoCheck()) void updater.check().catch(() => {});
 			}
 		}
 	})

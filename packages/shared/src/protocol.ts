@@ -48,11 +48,15 @@ export const MIN_PROTOCOL_VERSION = 2;
  * - "subagents.manage": creating, editing, and deleting/resetting user subagent presets (`subagents.save`, `subagents.delete`).
  * - "providers.account": plugin provider account usage/quota reads (`providers.accountUsage`) and
  *   daily check-ins (`providers.checkin`), plus `ProviderInfo.accountFeatures`.
+ * - "providers.autoCheckin": backend-managed daily auto check-in (`ArgonSettings.autoCheckin` and
+ *   `ProviderInfo.lastCheckin`).
  * - "sessions.tree": visual session tree inspection, navigation (`sessions.getTree`,
  *   `sessions.navigateTree`), entry bookmarking (`sessions.setEntryLabel`), and cloning from a
  *   specific leaf (`sessions.clone { leafId }`).
  * - "sessions.trace": per-LLM-call HTTP request/response trace inspection (`sessions.getEntryTrace`,
  *   `SessionTreeStep.hasTrace`).
+ * - "resources.manage": inspecting, creating, editing, deleting, and toggling pi resources
+ *   (`AGENTS.md`, skills, prompt templates) across global and project scopes (`resources.*`).
  */
 export type Capability =
 	| "packages.manage"
@@ -71,8 +75,10 @@ export type Capability =
 	| "subagents"
 	| "subagents.manage"
 	| "providers.account"
+	| "providers.autoCheckin"
 	| "sessions.tree"
-	| "sessions.trace";
+	| "sessions.trace"
+	| "resources.manage";
 
 // ---------------------------------------------------------------------------
 // Domain types
@@ -171,6 +177,8 @@ export interface ModelInfo extends ModelRef {
 	name: string;
 	reasoning: boolean;
 	contextWindow?: number;
+	/** Supports provider-native web search (the built-in `web_search` tool). Absent from older backends. */
+	webSearch?: boolean;
 }
 
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | (string & {});
@@ -196,6 +204,8 @@ export interface SessionSummary {
 	/** True when the session is currently loaded in the backend. */
 	loaded: boolean;
 	running: boolean;
+	/** Outcome of the most recent settled run in this loaded session, cleared while running. */
+	lastRunOutcome?: SessionRunOutcome;
 	/** Archived sessions are listed apart (Argon preference, per environment). */
 	archived?: boolean;
 	/** When the session was pinned (epoch ms); pinned sessions are listed apart, newest pin first (D16). */
@@ -203,6 +213,8 @@ export interface SessionSummary {
 }
 
 export type SessionStatus = "idle" | "running";
+
+export type SessionRunOutcome = "completed" | "error";
 
 /** A batch of questions. IDs are assigned by the backend, independent of display text. */
 export interface AskPrompt {
@@ -519,6 +531,31 @@ export interface BranchPoint {
 
 export type SessionTreeStepKind = "user" | "llm_call" | "tool_result" | "compaction" | "branch_summary" | "custom";
 
+/** One tool call issued by an `llm_call` step, as the model sent it. */
+export interface SessionTreeToolCall {
+	/** Provider tool-call id; the matching `tool_result` step carries the same `toolCallId`. */
+	id: string;
+	name: string;
+	/** Arguments as pretty-printed JSON (2-space indent), capped like `fullText`. "{}" when empty. */
+	argsJson: string;
+	/** Set when the model's arguments text was not a valid JSON object (`argsJson` is then "{}"). */
+	argsError?: string;
+	/** Namespace of a namespaced tool (e.g. an MCP server), when the provider reported one. */
+	namespace?: string;
+}
+
+/** A call a tool made to other tools (e.g. codemode), recorded on its `tool_result` step. Results are not kept. */
+export interface SessionTreeNestedCall {
+	id: string;
+	name: string;
+	/** Pretty-printed JSON arguments; absent when pi dropped them for size (see `argsBytes`). */
+	argsJson?: string;
+	argsBytes?: number;
+	status: "ok" | "error" | "unfinished";
+	error?: string;
+	durationMs?: number;
+}
+
 /** One granular entry inside a folded SessionTreeNode (1:1 with a raw session entry). */
 export interface SessionTreeStep {
 	entryId: string;
@@ -533,8 +570,24 @@ export interface SessionTreeStep {
 	isError?: boolean;
 	aborted?: boolean;
 	usage?: UsageInfo;
-	/** Reserved for Phase 2 Request/Trace Inspector. */
+	/** A request/response trace exists for this `llm_call` (`sessions.trace`). */
 	hasTrace?: boolean;
+	/** `llm_call`: tool calls in the order the model sent them. */
+	toolCalls?: SessionTreeToolCall[];
+	/** `llm_call`: reasoning text, capped like `fullText`; "[redacted]" for redacted thinking blocks. */
+	thinking?: string;
+	/** `llm_call`: pi stop reason ("stop", "toolUse", "length", "error", "aborted", ...). */
+	stopReason?: string;
+	/** `llm_call`: request start to message end. `tool_result`: tool execution time. */
+	durationMs?: number;
+	/** `tool_result`: id of the call this result answers. */
+	toolCallId?: string;
+	/** `tool_result`: the tool's structured `details` as pretty JSON (binary strings elided), capped like `fullText`. */
+	detailsJson?: string;
+	/** `tool_result`: number of images in the result content. */
+	imageCount?: number;
+	/** `tool_result`: calls the tool made to other tools. */
+	nestedCalls?: SessionTreeNestedCall[];
 }
 
 export type SessionTreeNodeKind = "turn" | "compaction" | "branch_summary" | "entry";
@@ -586,6 +639,8 @@ export interface TraceToolSummary {
 	name: string;
 	description?: string;
 	schemaChars: number;
+	/** The tool's input JSON schema as sent to the provider, pretty-printed; capped like `fullText`. */
+	parametersJson?: string;
 }
 
 export interface TraceSizeBreakdown {
@@ -682,6 +737,8 @@ export interface ProviderInfo {
 	modelCount: number;
 	/** Optional account hooks a community plugin provider exposes (`auth.usage`, `auth.checkin`). */
 	accountFeatures?: { usage: boolean; checkin: boolean };
+	/** Most recent check-in recorded by the backend (manual or automatic). */
+	lastCheckin?: ProviderCheckinRecord;
 }
 
 /** One quota/allowance window reported by a plugin provider's `auth.usage` hook. */
@@ -744,6 +801,13 @@ export interface ProviderCheckinResult {
 	message: string;
 	/** ISO-8601 timestamp when the vendor's check-in day turns, or `""` when unknown. */
 	until: string;
+}
+
+export interface ProviderCheckinRecord {
+	/** ISO-8601 timestamp when the check-in finished. */
+	at: string;
+	source: "auto" | "manual";
+	result: ProviderCheckinResult;
 }
 
 /** A question a login flow waits on. `select` answers with an option id. */
@@ -997,6 +1061,72 @@ export interface ResourceSettings {
 	prompts: string[];
 }
 
+export type ResourceScope = "global" | "project";
+export type ContextFileRole = "global" | "project" | "ancestor";
+export type ResourceOrigin = "local" | "agents" | "package" | "settings";
+export type ManagedResourceKind = "context" | "skill" | "prompt";
+
+export interface ContextFileInfo {
+	role: ContextFileRole;
+	path: string;
+	fileName: string;
+	exists: boolean;
+	editable: boolean;
+	size?: number;
+}
+
+export interface ManagedSkillInfo {
+	path: string;
+	baseDir: string;
+	name: string;
+	description: string;
+	disableModelInvocation: boolean;
+	scope: ResourceScope;
+	origin: ResourceOrigin;
+	package?: string;
+	enabled: boolean;
+	toggleable: boolean;
+	editable: boolean;
+	deletable: boolean;
+	isDirectorySkill: boolean;
+	extraFiles?: string[];
+	diagnostics?: string[];
+}
+
+export interface ManagedPromptInfo {
+	path: string;
+	name: string;
+	description: string;
+	argumentHint?: string;
+	scope: ResourceScope;
+	origin: Exclude<ResourceOrigin, "agents">;
+	package?: string;
+	enabled: boolean;
+	toggleable: boolean;
+	editable: boolean;
+	deletable: boolean;
+	diagnostics?: string[];
+}
+
+export interface ManagedResourcesSnapshot {
+	globalDir: string;
+	projectDir?: string;
+	projectTrusted?: boolean;
+	contextFiles: ContextFileInfo[];
+	skills: ManagedSkillInfo[];
+	prompts: ManagedPromptInfo[];
+	warnings: string[];
+	pendingSessions: string[];
+}
+
+export interface ResourceTextResult {
+	path: string;
+	text: string;
+	version: string;
+	exists: boolean;
+	editable: boolean;
+}
+
 /** A persisted "always allow" rule. `command` (bash only) matches commands equal to it or starting with it plus a space. */
 export interface PermissionRule {
 	tool: string;
@@ -1078,6 +1208,18 @@ export interface BrowserSettings {
 	executablePath?: string;
 }
 
+/** Web search settings for the built-in `web-search` extension. */
+export interface WebSearchSettings {
+	/**
+	 * How `web_search` / `url_context` chooses its provider/model:
+	 * - "current" (default): use the session's current model (when its provider supports native search).
+	 * - "model": always use the configured `model` (enables cross-provider search, e.g. chatting with OpenAI while searching via Google).
+	 */
+	mode?: "current" | "model";
+	/** Dedicated search model used when `mode === "model"`. */
+	model?: ModelRef;
+}
+
 /** Argon's own settings, per backend environment ($ARGON_HOME/settings.json). */
 export interface ArgonSettings {
 	/**
@@ -1113,6 +1255,10 @@ export interface ArgonSettings {
 	subagents?: SubagentSettings;
 	/** Built-in browser control settings. */
 	browser?: BrowserSettings;
+	/** Built-in web search settings (`web-search` extension). */
+	webSearch?: WebSearchSettings;
+	/** Automatically run daily check-in for signed-in plugin providers that support it. Default false. */
+	autoCheckin?: boolean;
 }
 
 /**
@@ -1185,6 +1331,10 @@ export interface AvailableToolInfo {
 	exposure?: "direct" | "model-only" | "codemode" | "deferred" | "hidden";
 	namespace?: string;
 	defaultActive?: boolean;
+	/** Input JSON schema, pretty-printed (as registered; may differ from what a provider was sent). */
+	parametersJson?: string;
+	/** File or package that registered the tool, on the backend's machine (display only). */
+	sourcePath?: string;
 }
 
 export interface ToolPresetInfo {
@@ -1256,6 +1406,8 @@ export interface SessionState {
 	cwd: string;
 	name?: string;
 	status: SessionStatus;
+	/** Outcome of the most recent settled run, cleared when a new run starts. */
+	lastRunOutcome?: SessionRunOutcome;
 	model?: ModelRef;
 	thinkingLevel: ThinkingLevel;
 	availableThinkingLevels: ThinkingLevel[];
@@ -1320,7 +1472,7 @@ export interface SessionSnapshot {
 
 export type SessionEvent =
 	| { type: "run_started" }
-	| { type: "run_settled"; aborted: boolean }
+	| { type: "run_settled"; aborted: boolean; outcome?: SessionRunOutcome }
 	| { type: "item_added"; item: TranscriptItem }
 	/** Authoritative replacement of an item (e.g. message_end). */
 	| { type: "item_replaced"; item: TranscriptItem }
@@ -1408,6 +1560,7 @@ export interface SessionEventEnvelope {
 export type GlobalEvent =
 	| { type: "extensions_changed" }
 	| { type: "packages_changed" }
+	| { type: "resources_changed" }
 	| { type: "sessions_changed" }
 	| { type: "session_unloaded"; sessionId: string }
 	| { type: "projects_changed" }
@@ -2076,6 +2229,45 @@ export interface Methods {
 	};
 	"projects.setTrust": {
 		params: { cwd: string; decision: ProjectTrustDecision };
+		result: Record<string, never>;
+	};
+	"resources.list": { params: { cwd?: string }; result: ManagedResourcesSnapshot };
+	"resources.readText": {
+		params: { kind: ManagedResourceKind; path: string; cwd?: string };
+		result: ResourceTextResult;
+	};
+	"resources.writeText": {
+		params: { kind: ManagedResourceKind; path: string; text: string; version: string; cwd?: string };
+		result: { path: string; version: string };
+	};
+	"resources.createSkill": {
+		params: {
+			scope: ResourceScope;
+			cwd?: string;
+			name: string;
+			description: string;
+			body: string;
+			disableModelInvocation?: boolean;
+		};
+		result: { path: string; version: string };
+	};
+	"resources.createPrompt": {
+		params: {
+			scope: ResourceScope;
+			cwd?: string;
+			name: string;
+			description?: string;
+			argumentHint?: string;
+			body: string;
+		};
+		result: { path: string; version: string };
+	};
+	"resources.delete": {
+		params: { kind: ManagedResourceKind; path: string; cwd?: string };
+		result: Record<string, never>;
+	};
+	"resources.setEnabled": {
+		params: { kind: "skill" | "prompt"; path: string; scope: ResourceScope; cwd?: string; enabled: boolean };
 		result: Record<string, never>;
 	};
 	"sessions.unload": { params: { sessionId: string }; result: Record<string, never> };

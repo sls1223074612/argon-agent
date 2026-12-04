@@ -1,15 +1,14 @@
-import type { EntryTrace, SessionState, SessionTreeNode, SessionTreeStep } from "@argon/shared";
+import type { SessionState, SessionTreeNode, SessionTreeSnapshot, SessionTreeStep } from "@argon/shared";
 import {
+	ArrowLeft,
 	Bookmark,
 	ChevronDown,
 	ChevronRight,
 	CopyPlus,
 	Crosshair,
 	GitBranch,
-	GitCommitHorizontal,
 	GitFork,
 	Maximize2,
-	MessageSquare,
 	Minimize2,
 	PanelBottom,
 	PanelRight,
@@ -17,20 +16,28 @@ import {
 	Play,
 	RotateCcw,
 	Scan,
-	Sparkles,
 	Tag,
-	Wrench,
 	X,
 	ZoomIn,
 	ZoomOut,
 } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { CopyButton } from "@/components/MessageActions";
+import { TreeContextTab, TreeRawTab } from "@/components/SessionTreeContext";
+import {
+	LlmCallDetail,
+	StepKindIcon,
+	stepKindLabel,
+	ToolCallDetail,
+	TurnTimeline,
+	UsageSummaryGrid,
+} from "@/components/SessionTreeDetails";
+import { SessionTreeRail } from "@/components/SessionTreeRail";
+import { TreeNodeHoverCard, useTreeHoverPreview } from "@/components/TreeNodeHoverCard";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import type { t as i18nT } from "@/i18n";
-import { formatCurrency, formatNumber, formatTokens } from "@/lib/format";
+import { formatTokens } from "@/lib/format";
 import {
 	ancestorIdsOf,
 	type LayoutNode,
@@ -38,17 +45,22 @@ import {
 	TREE_STEP_ROW_HEIGHT,
 	TREE_TURN_COMPACT_HEIGHT,
 } from "@/lib/tree-layout";
+import { computePathStats, nodeContextTokens } from "@/lib/tree-stats";
+import { buildTurnTimeline, findToolCall, type PairedToolCall } from "@/lib/tree-steps";
 import { cn } from "@/lib/utils";
 import { useApp } from "@/stores/app";
 import { useSidePanel } from "@/stores/side-panel";
 import {
-	TREE_AUTO_HORIZONTAL_BREAKPOINT,
-	TREE_CANVAS_MIN_HEIGHT,
-	TREE_CANVAS_MIN_WIDTH,
 	TREE_INSPECTOR_DEFAULT_HEIGHT,
 	TREE_INSPECTOR_DEFAULT_WIDTH,
 	TREE_INSPECTOR_MIN_HEIGHT,
 	TREE_INSPECTOR_MIN_WIDTH,
+	TREE_RAIL_ENTER_HEIGHT,
+	TREE_RAIL_ENTER_WIDTH,
+	TREE_RAIL_EXIT_HEIGHT,
+	TREE_RAIL_EXIT_WIDTH,
+	TREE_RAIL_MIN_HEIGHT,
+	TREE_RAIL_MIN_WIDTH,
 	useTreeView,
 } from "@/stores/tree-view";
 
@@ -57,23 +69,6 @@ const MAX_SCALE = 1.5;
 
 function clampScale(scale: number): number {
 	return Math.min(MAX_SCALE, Math.max(MIN_SCALE, scale));
-}
-
-function stepKindLabel(kind: SessionTreeStep["kind"], translate: typeof i18nT): string {
-	switch (kind) {
-		case "user":
-			return translate("tree.stepKind.user");
-		case "llm_call":
-			return translate("tree.stepKind.llmCall");
-		case "tool_result":
-			return translate("tree.stepKind.toolResult");
-		case "compaction":
-			return translate("tree.stepKind.compaction");
-		case "branch_summary":
-			return translate("tree.stepKind.branchSummary");
-		default:
-			return translate("tree.stepKind.custom");
-	}
 }
 
 export function SessionTreeTab(_props: { cwd: string }) {
@@ -106,6 +101,7 @@ export function SessionTreeView({ session }: { session: SessionState }) {
 	const containerRef = useRef<HTMLDivElement>(null);
 	const [containerSize, setContainerSize] = useState({ width: 0, height: 0 });
 	const [resizing, setResizing] = useState(false);
+	const [railMode, setRailMode] = useState(false);
 
 	const inspectorDock = useTreeView((s) => s.inspectorDock);
 	const inspectorWidth = useTreeView((s) => s.inspectorWidth);
@@ -129,65 +125,91 @@ export function SessionTreeView({ session }: { session: SessionState }) {
 		return () => observer.disconnect();
 	}, []);
 
-	const resolvedDock: "bottom" | "right" =
-		inspectorDock === "bottom"
-			? "bottom"
-			: inspectorDock === "right"
-				? "right"
-				: containerSize.width >= TREE_AUTO_HORIZONTAL_BREAKPOINT
-					? "right"
-					: "bottom";
-
-	const maxBottomHeight =
-		containerSize.height > 0 ? Math.max(TREE_INSPECTOR_MIN_HEIGHT, containerSize.height - TREE_CANVAS_MIN_HEIGHT) : 480;
+	const maxBottomHeight = containerSize.height > 0 ? Math.max(160, containerSize.height - TREE_RAIL_MIN_HEIGHT) : 480;
+	const minBottomHeight = Math.min(TREE_INSPECTOR_MIN_HEIGHT, maxBottomHeight);
 	const clampedHeight = Math.min(
 		maxBottomHeight,
-		Math.max(TREE_INSPECTOR_MIN_HEIGHT, inspectorHeight ?? TREE_INSPECTOR_DEFAULT_HEIGHT),
+		Math.max(minBottomHeight, inspectorHeight ?? TREE_INSPECTOR_DEFAULT_HEIGHT),
 	);
 
-	const maxRightWidth = containerSize.width > 0 ? Math.max(180, containerSize.width - TREE_CANVAS_MIN_WIDTH) : 440;
+	const maxRightWidth = containerSize.width > 0 ? Math.max(180, containerSize.width - TREE_RAIL_MIN_WIDTH) : 440;
 	const minRightWidth = Math.min(TREE_INSPECTOR_MIN_WIDTH, maxRightWidth);
 	const clampedWidth = Math.min(maxRightWidth, Math.max(minRightWidth, inspectorWidth ?? TREE_INSPECTOR_DEFAULT_WIDTH));
+
+	// Switch between full canvas and compact Git-graph rail with hysteresis to avoid flicker near the threshold.
+	useEffect(() => {
+		if (!hasSelectedNode) {
+			setRailMode(false);
+			return;
+		}
+		if (inspectorDock === "right") {
+			if (containerSize.width <= 0) return;
+			const canvasWidth = containerSize.width - clampedWidth;
+			setRailMode((prev) => {
+				if (canvasWidth < TREE_RAIL_ENTER_WIDTH) return true;
+				if (canvasWidth >= TREE_RAIL_EXIT_WIDTH) return false;
+				return prev;
+			});
+		} else {
+			if (containerSize.height <= 0) return;
+			const canvasHeight = containerSize.height - clampedHeight;
+			setRailMode((prev) => {
+				if (canvasHeight < TREE_RAIL_ENTER_HEIGHT) return true;
+				if (canvasHeight >= TREE_RAIL_EXIT_HEIGHT) return false;
+				return prev;
+			});
+		}
+	}, [hasSelectedNode, inspectorDock, containerSize.width, containerSize.height, clampedWidth, clampedHeight]);
+
+	const isRightDock = inspectorDock === "right";
 
 	return (
 		<div
 			ref={containerRef}
 			className={cn(
 				"flex min-h-0 flex-1 overflow-hidden",
-				resolvedDock === "right" ? "flex-row" : "flex-col",
+				isRightDock ? "flex-row" : "flex-col",
 				resizing && "select-none",
 			)}
 		>
-			<SessionTreeCanvas session={session} expanded={false} />
+			{railMode && hasSelectedNode ? (
+				<SessionTreeRail
+					session={session}
+					orientation={isRightDock ? "vertical" : "horizontal"}
+					disabledHover={resizing}
+				/>
+			) : (
+				<SessionTreeCanvas session={session} expanded={false} disabledHover={resizing} />
+			)}
 
 			{hasSelectedNode && (
 				<>
 					<TreeResizeHandle
-						orientation={resolvedDock === "right" ? "vertical" : "horizontal"}
+						orientation={isRightDock ? "vertical" : "horizontal"}
 						label={t("tree.resizeInspector")}
-						size={resolvedDock === "right" ? clampedWidth : clampedHeight}
-						min={resolvedDock === "right" ? minRightWidth : TREE_INSPECTOR_MIN_HEIGHT}
+						size={isRightDock ? clampedWidth : clampedHeight}
+						min={isRightDock ? minRightWidth : minBottomHeight}
 						onResizingChange={setResizing}
 						onReset={() => {
-							if (resolvedDock === "right") setInspectorWidth(undefined);
+							if (isRightDock) setInspectorWidth(undefined);
 							else setInspectorHeight(undefined);
 						}}
 						onResize={(next) => {
-							if (resolvedDock === "right") {
+							if (isRightDock) {
 								setInspectorWidth(Math.round(Math.min(maxRightWidth, Math.max(minRightWidth, next))));
 							} else {
-								setInspectorHeight(Math.round(Math.min(maxBottomHeight, Math.max(TREE_INSPECTOR_MIN_HEIGHT, next))));
+								setInspectorHeight(Math.round(Math.min(maxBottomHeight, Math.max(minBottomHeight, next))));
 							}
 						}}
 					/>
 					<div
-						style={resolvedDock === "right" ? { width: clampedWidth } : { height: clampedHeight }}
+						style={isRightDock ? { width: clampedWidth } : { height: clampedHeight }}
 						className={cn(
 							"flex min-h-0 min-w-0 shrink-0 flex-col bg-background",
-							resolvedDock === "right" ? "border-l" : "border-t",
+							isRightDock ? "border-l" : "border-t",
 						)}
 					>
-						<SessionTreeInspector session={session} showDockControls resolvedDock={resolvedDock} />
+						<SessionTreeInspector session={session} showDockControls />
 					</div>
 				</>
 			)}
@@ -289,7 +311,15 @@ function TreeResizeHandle({
 	);
 }
 
-function SessionTreeCanvas({ session, expanded }: { session: SessionState; expanded: boolean }) {
+function SessionTreeCanvas({
+	session,
+	expanded,
+	disabledHover = false,
+}: {
+	session: SessionState;
+	expanded: boolean;
+	disabledHover?: boolean;
+}) {
 	const { t } = useTranslation();
 	const setTreeExpanded = useSidePanel((s) => s.setTreeExpanded);
 
@@ -305,8 +335,14 @@ function SessionTreeCanvas({ session, expanded }: { session: SessionState; expan
 
 	const [hoveredNodeId, setHoveredNodeId] = useState<string>();
 	const [transform, setTransform] = useState({ x: 40, y: 40, scale: 1 });
+	const { preview, scheduleOpen, scheduleClose, cancelClose, cancelAndClose } = useTreeHoverPreview(disabledHover);
 
 	const viewportRef = useRef<HTMLDivElement>(null);
+	const [viewportEl, setViewportEl] = useState<HTMLDivElement | null>(null);
+	const setViewportRef = useCallback((el: HTMLDivElement | null) => {
+		viewportRef.current = el;
+		setViewportEl(el);
+	}, []);
 	const dragRef = useRef<{
 		pointerId: number;
 		startX: number;
@@ -400,37 +436,32 @@ function SessionTreeCanvas({ session, expanded }: { session: SessionState; expan
 		}
 	}, [snapshot, layout, fitView]);
 
-	// Native wheel listener so ctrl/meta+wheel can prevent browser page zoom cleanly.
+	// Native wheel listener: scroll wheel zooms around the pointer; drag pans the canvas.
 	useEffect(() => {
-		const vp = viewportRef.current;
-		if (!vp) return;
+		if (!viewportEl) return;
 		const onWheel = (e: WheelEvent) => {
 			e.preventDefault();
-			if (e.ctrlKey || e.metaKey) {
-				const rect = vp.getBoundingClientRect();
-				const pointerX = e.clientX - rect.left;
-				const pointerY = e.clientY - rect.top;
-				const factor = Math.exp(-e.deltaY * 0.008);
-				setTransform((prev) => {
-					const nextScale = clampScale(prev.scale * factor);
-					const ratio = nextScale / prev.scale;
-					return {
-						scale: nextScale,
-						x: pointerX - (pointerX - prev.x) * ratio,
-						y: pointerY - (pointerY - prev.y) * ratio,
-					};
-				});
-			} else {
-				setTransform((prev) => ({
-					...prev,
-					x: prev.x - e.deltaX,
-					y: prev.y - e.deltaY,
-				}));
-			}
+			cancelAndClose();
+			const deltaY = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY;
+			if (deltaY === 0) return;
+			const rect = viewportEl.getBoundingClientRect();
+			const pointerX = e.clientX - rect.left;
+			const pointerY = e.clientY - rect.top;
+			const sensitivity = e.ctrlKey || e.metaKey ? 0.008 : 0.002;
+			const factor = Math.exp(-deltaY * sensitivity);
+			setTransform((prev) => {
+				const nextScale = clampScale(prev.scale * factor);
+				const ratio = nextScale / prev.scale;
+				return {
+					scale: nextScale,
+					x: pointerX - (pointerX - prev.x) * ratio,
+					y: pointerY - (pointerY - prev.y) * ratio,
+				};
+			});
 		};
-		vp.addEventListener("wheel", onWheel, { passive: false });
-		return () => vp.removeEventListener("wheel", onWheel);
-	}, []);
+		viewportEl.addEventListener("wheel", onWheel, { passive: false });
+		return () => viewportEl.removeEventListener("wheel", onWheel);
+	}, [viewportEl, cancelAndClose]);
 
 	// Escape clears selection first, or exits expanded main view.
 	useEffect(() => {
@@ -451,6 +482,7 @@ function SessionTreeCanvas({ session, expanded }: { session: SessionState; expan
 	}, [selectedNodeId, selectNode, expanded, setTreeExpanded]);
 
 	const handleSelectNode = (node: SessionTreeNode, stepId?: string) => {
+		cancelAndClose();
 		selectNode(node.id, stepId);
 		if (expanded) {
 			useSidePanel.getState().show("tree");
@@ -507,12 +539,13 @@ function SessionTreeCanvas({ session, expanded }: { session: SessionState; expan
 
 	return (
 		<div
-			ref={viewportRef}
+			ref={setViewportRef}
 			className="@container/canvas relative min-h-0 min-w-0 flex-1 select-none overflow-hidden bg-[radial-gradient(color-mix(in_oklch,var(--border),transparent_40%)_1px,transparent_1px)] [background-size:20px_20px]"
 			onPointerDown={(e) => {
 				if (e.button !== 0) return;
 				const target = e.target as HTMLElement;
 				if (target.closest("[data-tree-node]") || target.closest("[data-tree-controls]")) return;
+				cancelAndClose();
 				e.currentTarget.setPointerCapture(e.pointerId);
 				dragRef.current = {
 					pointerId: e.pointerId,
@@ -530,6 +563,7 @@ function SessionTreeCanvas({ session, expanded }: { session: SessionState; expan
 				const dy = e.clientY - drag.startY;
 				if (Math.abs(dx) > 3 || Math.abs(dy) > 3) drag.moved = true;
 				if (drag.moved) {
+					cancelAndClose();
 					setTransform((prev) => ({ ...prev, x: drag.originX + dx, y: drag.originY + dy }));
 				}
 			}}
@@ -663,12 +697,28 @@ function SessionTreeCanvas({ session, expanded }: { session: SessionState; expan
 						selected={selectedNodeId === item.node.id}
 						selectedStepId={selectedNodeId === item.node.id ? selectedStepId : undefined}
 						hoveredPath={hoveredAncestors.has(item.node.id)}
-						onHover={(hover) => setHoveredNodeId(hover ? item.node.id : undefined)}
+						onHover={(hover, el) => {
+							if (hover) {
+								setHoveredNodeId(item.node.id);
+								if (el) scheduleOpen(item.node, el);
+							} else {
+								setHoveredNodeId((prev) => (prev === item.node.id ? undefined : prev));
+								scheduleClose();
+							}
+						}}
 						onSelect={(stepId) => handleSelectNode(item.node, stepId)}
 						onToggleExpand={() => toggleNodeExpanded(item.node.id)}
 					/>
 				))}
 			</div>
+
+			<TreeNodeHoverCard
+				preview={preview}
+				preferredSide="right"
+				onMouseEnter={cancelClose}
+				onMouseLeave={scheduleClose}
+				onSelectStep={(node, stepId) => handleSelectNode(node, stepId)}
+			/>
 		</div>
 	);
 }
@@ -676,12 +726,10 @@ function SessionTreeCanvas({ session, expanded }: { session: SessionState; expan
 function SessionTreeInspector({
 	session,
 	showDockControls = false,
-	resolvedDock,
 	inSidePanelForExpanded = false,
 }: {
 	session: SessionState;
 	showDockControls?: boolean;
-	resolvedDock?: "bottom" | "right";
 	inSidePanelForExpanded?: boolean;
 }) {
 	const { t } = useTranslation();
@@ -693,6 +741,7 @@ function SessionTreeInspector({
 	const snapshot = useTreeView((s) => s.snapshots[session.sessionId]);
 	const selectedNodeId = useTreeView((s) => s.selectedNodeId);
 	const selectedStepId = useTreeView((s) => s.selectedStepId);
+	const selectedToolCallId = useTreeView((s) => s.selectedToolCallId);
 	const inspectorTab = useTreeView((s) => s.inspectorTab);
 	const inspectorDock = useTreeView((s) => s.inspectorDock);
 	const loadTree = useTreeView((s) => s.loadTree);
@@ -703,12 +752,37 @@ function SessionTreeInspector({
 	const [busy, setBusy] = useState(false);
 	const [editingLabel, setEditingLabel] = useState(false);
 	const [labelDraft, setLabelDraft] = useState("");
+	const inspectorScrollRef = useRef<HTMLDivElement>(null);
+	const overviewScrollTopRef = useRef<Map<string, number>>(new Map());
+	const prevSelectionRef = useRef<{ nodeId?: string; stepId?: string }>({});
 
 	const selectedNode = useMemo(() => snapshot?.nodes.find((n) => n.id === selectedNodeId), [snapshot, selectedNodeId]);
 	const selectedStep = useMemo(
 		() => selectedNode?.steps.find((s) => s.entryId === selectedStepId),
 		[selectedNode, selectedStepId],
 	);
+	// A tool call is shown with its result, whether it was picked from the timeline or its result step was clicked.
+	const selectedToolCall = useMemo(() => {
+		if (!selectedNode) return undefined;
+		if (selectedToolCallId) return findToolCall(selectedNode.steps, { toolCallId: selectedToolCallId });
+		if (selectedStep?.kind === "tool_result")
+			return findToolCall(selectedNode.steps, { resultEntryId: selectedStep.entryId });
+		return undefined;
+	}, [selectedNode, selectedStep, selectedToolCallId]);
+
+	// Preserve overview scroll position when drilling into a step and returning to the turn.
+	useLayoutEffect(() => {
+		const scroller = inspectorScrollRef.current;
+		const prev = prevSelectionRef.current;
+		prevSelectionRef.current = { nodeId: selectedNodeId, stepId: selectedStepId };
+		if (!scroller || inspectorTab !== "steps") return;
+		if (selectedNodeId && !selectedStepId && prev.nodeId === selectedNodeId && prev.stepId) {
+			const saved = overviewScrollTopRef.current.get(selectedNodeId);
+			if (saved !== undefined) scroller.scrollTop = saved;
+		} else if (selectedStepId) {
+			scroller.scrollTop = 0;
+		}
+	}, [selectedNodeId, selectedStepId, inspectorTab]);
 
 	// Reset label draft when selection changes.
 	// biome-ignore lint/correctness/useExhaustiveDependencies: Reset draft when selected node or step changes.
@@ -761,10 +835,10 @@ function SessionTreeInspector({
 	const handleJumpHere = async () => {
 		if (!canMutate) return;
 		setBusy(true);
-		const toLatestLeaf = !selectedNode.isOnActivePath && selectedNode.childIds.length > 0;
+		const targetId = selectedStep && selectedStep.kind !== "user" ? selectedStep.entryId : selectedNode.tailEntryId;
 		const res = await navigateSessionTree(session.sessionId, {
-			targetId: selectedNode.tailEntryId,
-			toLatestLeaf,
+			targetId,
+			toLatestLeaf: false,
 		});
 		setBusy(false);
 		if (res && !res.cancelled) finishMutation(false);
@@ -814,11 +888,13 @@ function SessionTreeInspector({
 	};
 
 	return (
-		<aside aria-label={t("tree.inspector.title")} className="flex min-h-0 flex-1 flex-col bg-background">
+		<aside aria-label={t("tree.inspector.title")} className="flex min-h-0 flex-1 select-text flex-col bg-background">
 			<div className="flex items-center justify-between gap-2 border-b px-3.5 py-2.5">
 				<div className="min-w-0">
 					<div className="flex items-center gap-1.5 text-sm font-medium">
-						{selectedStep ? (
+						{selectedToolCall ? (
+							<span>{t("tree.toolCall.title")}</span>
+						) : selectedStep ? (
 							<span>{stepKindLabel(selectedStep.kind, t)}</span>
 						) : selectedNode.kind === "compaction" ? (
 							<span>{t("tree.milestone.compaction")}</span>
@@ -844,25 +920,6 @@ function SessionTreeInspector({
 							aria-label={t("tree.dock.label")}
 							className="flex items-center rounded-md border bg-muted/40 p-0.5"
 						>
-							<Button
-								type="button"
-								variant="ghost"
-								size="icon-xs"
-								title={t("tree.dock.auto", {
-									mode: resolvedDock === "right" ? t("tree.dock.right") : t("tree.dock.bottom"),
-								})}
-								aria-label={t("tree.dock.auto", {
-									mode: resolvedDock === "right" ? t("tree.dock.right") : t("tree.dock.bottom"),
-								})}
-								aria-pressed={inspectorDock === "auto"}
-								onClick={() => setInspectorDock("auto")}
-								className={cn(
-									"size-5 rounded-sm",
-									inspectorDock === "auto" && "bg-background text-foreground shadow-2xs",
-								)}
-							>
-								<Sparkles className="size-3" />
-							</Button>
 							<Button
 								type="button"
 								variant="ghost"
@@ -1027,47 +1084,57 @@ function SessionTreeInspector({
 				)}
 			</div>
 
-			{/* Inspector tabs: Overview | Request */}
-			<div className="flex border-b px-3.5" role="tablist">
-				<button
-					type="button"
-					role="tab"
-					aria-selected={inspectorTab === "overview"}
-					onClick={() => setInspectorTab("overview")}
-					className={cn(
-						"border-b-2 px-2.5 py-2 text-xs font-medium transition-colors",
-						inspectorTab === "overview"
-							? "border-primary text-foreground"
-							: "border-transparent text-muted-foreground hover:text-foreground",
-					)}
-				>
-					{t("tree.inspector.overviewTab")}
-				</button>
-				<button
-					type="button"
-					role="tab"
-					aria-selected={inspectorTab === "request"}
-					onClick={() => setInspectorTab("request")}
-					className={cn(
-						"border-b-2 px-2.5 py-2 text-xs font-medium transition-colors",
-						inspectorTab === "request"
-							? "border-primary text-foreground"
-							: "border-transparent text-muted-foreground hover:text-foreground",
-					)}
-				>
-					{t("tree.inspector.requestTab")}
-				</button>
+			<div className="flex border-b px-2" role="tablist">
+				{(["overview", "steps", "context", "raw"] as const).map((tab) => (
+					<button
+						key={tab}
+						type="button"
+						role="tab"
+						aria-selected={inspectorTab === tab}
+						onClick={() => setInspectorTab(tab)}
+						className={cn(
+							"-mb-px border-b-2 px-2 py-2 text-xs font-medium whitespace-nowrap transition-colors",
+							inspectorTab === tab
+								? "border-primary text-foreground"
+								: "border-transparent text-muted-foreground hover:text-foreground",
+						)}
+					>
+						{t(`tree.inspector.tabs.${tab}`)}
+					</button>
+				))}
 			</div>
 
-			<div className="min-h-0 flex-1 overflow-y-auto p-3.5 text-xs">
+			<div ref={inspectorScrollRef} className="min-h-0 flex-1 overflow-y-auto p-3.5 text-xs">
 				{inspectorTab === "overview" ? (
-					<TreeOverviewTab
+					<TreeOverviewTab snapshot={snapshot} node={selectedNode} />
+				) : inspectorTab === "steps" ? (
+					<TreeStepsTab
+						sessionId={session.sessionId}
 						node={selectedNode}
 						step={selectedStep}
+						toolCall={selectedToolCall}
+						onSelectStep={(entryId, toolCallId) => {
+							if (entryId && !selectedStep && inspectorScrollRef.current) {
+								overviewScrollTopRef.current.set(selectedNode.id, inspectorScrollRef.current.scrollTop);
+							}
+							selectNode(selectedNode.id, entryId, toolCallId);
+						}}
+						onOpenContext={() => setInspectorTab("context")}
+					/>
+				) : inspectorTab === "context" ? (
+					<TreeContextTab
+						sessionId={session.sessionId}
+						node={selectedNode}
+						step={selectedToolCall?.llmStep ?? selectedStep}
+						fallbackContextWindow={session.contextUsage?.contextWindow}
 						onSelectStep={(entryId) => selectNode(selectedNode.id, entryId)}
 					/>
 				) : (
-					<TreeRequestTab sessionId={session.sessionId} node={selectedNode} step={selectedStep} />
+					<TreeRawTab
+						sessionId={session.sessionId}
+						node={selectedNode}
+						step={selectedToolCall?.llmStep ?? selectedStep}
+					/>
 				)}
 			</div>
 		</aside>
@@ -1087,7 +1154,7 @@ function TreeNodeCard({
 	selected: boolean;
 	selectedStepId?: string;
 	hoveredPath: boolean;
-	onHover: (hover: boolean) => void;
+	onHover: (hover: boolean, el?: HTMLElement) => void;
 	onSelect: (stepId?: string) => void;
 	onToggleExpand: () => void;
 }) {
@@ -1103,7 +1170,7 @@ function TreeNodeCard({
 				tabIndex={0}
 				aria-selected={selected}
 				style={{ left: x, top: y, width, height }}
-				onMouseEnter={() => onHover(true)}
+				onMouseEnter={(e) => onHover(true, e.currentTarget)}
 				onMouseLeave={() => onHover(false)}
 				onClick={() => onSelect(undefined)}
 				onKeyDown={(e) => {
@@ -1144,6 +1211,7 @@ function TreeNodeCard({
 
 	const title = node.userPreview ?? node.assistantPreview ?? t("tree.emptyTurn");
 	const hasExpandableSteps = node.steps.length > 1;
+	const contextTokens = nodeContextTokens(node);
 
 	return (
 		<div
@@ -1152,7 +1220,7 @@ function TreeNodeCard({
 			tabIndex={0}
 			aria-selected={selected}
 			style={{ left: x, top: y, width, height }}
-			onMouseEnter={() => onHover(true)}
+			onMouseEnter={(e) => onHover(true, e.currentTarget)}
 			onMouseLeave={() => onHover(false)}
 			onClick={() => onSelect(undefined)}
 			onKeyDown={(e) => {
@@ -1196,14 +1264,10 @@ function TreeNodeCard({
 
 				<div className="flex items-center justify-between gap-1.5 text-[11px] text-muted-foreground">
 					<div className="flex min-w-0 items-center gap-1.5 truncate">
-						{node.toolCallCount > 0 && (
-							<span className="inline-flex items-center gap-0.5 tabular-nums">
-								<Wrench className="size-2.5" />
-								{node.toolCallCount}
+						{contextTokens !== undefined ? (
+							<span className="tabular-nums" title={t("tree.usage.endContext")}>
+								{formatTokens(contextTokens)}
 							</span>
-						)}
-						{node.totalUsage?.totalTokens ? (
-							<span className="tabular-nums">{formatTokens(node.totalUsage.totalTokens)}</span>
 						) : node.assistantPreview && node.userPreview ? (
 							<span className="truncate">{node.assistantPreview}</span>
 						) : null}
@@ -1219,9 +1283,8 @@ function TreeNodeCard({
 							}}
 							aria-label={expanded ? t("tree.collapseSteps") : t("tree.expandSteps")}
 							title={expanded ? t("tree.collapseSteps") : t("tree.expandSteps")}
-							className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] hover:bg-muted hover:text-foreground"
+							className="inline-flex items-center rounded p-0.5 text-[10px] hover:bg-muted hover:text-foreground"
 						>
-							<span className="tabular-nums">{node.steps.length}</span>
 							{expanded ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
 						</button>
 					)}
@@ -1267,42 +1330,66 @@ function TreeNodeCard({
 	);
 }
 
-function StepKindIcon({ kind }: { kind: SessionTreeStep["kind"] }) {
-	switch (kind) {
-		case "user":
-			return <MessageSquare className="size-3 shrink-0 text-sky-500" />;
-		case "llm_call":
-			return <GitCommitHorizontal className="size-3 shrink-0 text-primary" />;
-		case "tool_result":
-			return <Wrench className="size-3 shrink-0 text-amber-500" />;
-		default:
-			return <GitBranch className="size-3 shrink-0 text-muted-foreground" />;
-	}
-}
-
-function TreeOverviewTab({
+function TreeStepsTab({
+	sessionId,
 	node,
 	step,
+	toolCall,
 	onSelectStep,
+	onOpenContext,
 }: {
+	sessionId: string;
 	node: SessionTreeNode;
 	step?: SessionTreeStep;
-	onSelectStep: (entryId?: string) => void;
+	toolCall?: PairedToolCall;
+	onSelectStep: (entryId?: string, toolCallId?: string) => void;
+	onOpenContext: () => void;
 }) {
 	const { t } = useTranslation();
+	const timeline = useMemo(() => buildTurnTimeline(node.steps), [node.steps]);
+	const selectToolCall = (pc: PairedToolCall) => onSelectStep(pc.result?.entryId ?? pc.llmStep.entryId, pc.call.id);
+
+	if (toolCall) {
+		return (
+			<ToolCallDetail
+				sessionId={sessionId}
+				paired={toolCall}
+				onBack={() => onSelectStep(undefined)}
+				onSelectLlm={() => onSelectStep(toolCall.llmStep.entryId)}
+			/>
+		);
+	}
+
+	if (step?.kind === "llm_call") {
+		const item = timeline.find((i) => i.type === "llm" && i.step.entryId === step.entryId);
+		return (
+			<LlmCallDetail
+				step={step}
+				calls={item?.type === "llm" ? item.calls : []}
+				onBack={() => onSelectStep(undefined)}
+				onSelectToolCall={selectToolCall}
+				onOpenContext={onOpenContext}
+			/>
+		);
+	}
 
 	if (step) {
+		const stepText = step.fullText ?? step.preview;
 		return (
 			<div className="space-y-3">
 				<div className="flex items-center justify-between gap-2">
-					<span className="font-medium text-foreground">{stepKindLabel(step.kind, t)}</span>
 					<button
 						type="button"
 						onClick={() => onSelectStep(undefined)}
-						className="text-[11px] text-primary hover:underline"
+						className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-primary transition-colors hover:bg-primary/10"
 					>
+						<ArrowLeft className="size-3.5" />
 						{t("tree.inspector.backToTurn")}
 					</button>
+					<div className="flex items-center gap-1">
+						<span className="font-medium text-foreground">{stepKindLabel(step.kind, t)}</span>
+						<CopyButton text={stepText} />
+					</div>
 				</div>
 
 				{(step.model || step.label) && (
@@ -1331,20 +1418,57 @@ function TreeOverviewTab({
 					</div>
 				)}
 
-				{step.usage && <UsageSummaryGrid usage={step.usage} />}
+				{step.usage && (
+					<UsageSummaryGrid
+						usage={step.usage}
+						contextTokens={step.usage.totalTokens > 0 ? step.usage.totalTokens : undefined}
+					/>
+				)}
 
 				<div className="rounded-lg border bg-muted/20 p-2.5">
 					<pre className="whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-foreground">
-						{step.fullText ?? step.preview}
+						{stepText}
 					</pre>
 				</div>
 			</div>
 		);
 	}
 
+	return (
+		<section className="space-y-1.5">
+			<h3 className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+				{t("tree.inspector.steps", { count: node.steps.length })}
+			</h3>
+			<TurnTimeline
+				items={timeline}
+				onSelectStep={(entryId) => onSelectStep(entryId)}
+				onSelectToolCall={selectToolCall}
+			/>
+		</section>
+	);
+}
+
+function TreeOverviewTab({ snapshot, node }: { snapshot?: SessionTreeSnapshot; node: SessionTreeNode }) {
+	const { t } = useTranslation();
+	const pathStats = useMemo(() => (snapshot ? computePathStats(snapshot, node.id) : undefined), [snapshot, node.id]);
 	const userStep = node.steps.find((s) => s.kind === "user");
 	const lastLlm = [...node.steps].reverse().find((s) => s.kind === "llm_call");
 	const milestoneStep = node.kind === "compaction" || node.kind === "branch_summary" ? node.steps[0] : undefined;
+	const userText = userStep ? (userStep.fullText ?? userStep.preview) : undefined;
+	const responseText = (milestoneStep ?? lastLlm)?.fullText ?? (milestoneStep ?? lastLlm)?.preview;
+	const contextTokens = nodeContextTokens(node);
+	const contextDelta =
+		contextTokens !== undefined && pathStats?.previousContextTokens !== undefined
+			? contextTokens - pathStats.previousContextTokens
+			: undefined;
+	const showTurnStats = Boolean(
+		node.totalUsage || contextTokens !== undefined || node.llmCallCount > 0 || node.toolCallCount > 0,
+	);
+	const showSessionStats = Boolean(
+		pathStats &&
+			pathStats.nodeCount > 1 &&
+			(pathStats.usage || pathStats.llmCallCount > 0 || pathStats.toolCallCount > 0),
+	);
 
 	return (
 		<div className="space-y-4">
@@ -1355,421 +1479,74 @@ function TreeOverviewTab({
 				</div>
 			)}
 
-			{userStep && (
+			{userStep && userText !== undefined && (
 				<section className="space-y-1">
-					<h3 className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-						{t("tree.stepKind.user")}
-					</h3>
-					<div className="rounded-lg border bg-muted/20 p-2.5">
-						<p className="whitespace-pre-wrap break-words leading-relaxed text-foreground">
-							{userStep.fullText ?? userStep.preview}
-						</p>
-					</div>
-				</section>
-			)}
-
-			{(lastLlm || milestoneStep) && (
-				<section className="space-y-1">
-					<h3 className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-						{milestoneStep ? stepKindLabel(milestoneStep.kind, t) : t("tree.inspector.response")}
-					</h3>
-					<div className="rounded-lg border bg-muted/20 p-2.5">
-						<p className="whitespace-pre-wrap break-words leading-relaxed text-foreground">
-							{(milestoneStep ?? lastLlm)?.fullText ?? (milestoneStep ?? lastLlm)?.preview}
-						</p>
-					</div>
-				</section>
-			)}
-
-			{node.totalUsage && (
-				<section className="space-y-1.5">
-					<h3 className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-						{t("tree.inspector.usage")}
-					</h3>
-					<UsageSummaryGrid usage={node.totalUsage} />
-				</section>
-			)}
-
-			<section className="space-y-1.5">
-				<h3 className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-					{t("tree.inspector.steps", { count: node.steps.length })}
-				</h3>
-				<div className="space-y-1">
-					{node.steps.map((s) => (
-						<button
-							key={s.entryId}
-							type="button"
-							onClick={() => onSelectStep(s.entryId)}
-							className="flex w-full items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left transition-colors hover:bg-muted/50"
-						>
-							<StepKindIcon kind={s.kind} />
-							<div className="min-w-0 flex-1">
-								<div className="flex items-center justify-between gap-2">
-									<span className="flex items-center gap-1.5 font-medium text-foreground">
-										{stepKindLabel(s.kind, t)}
-										{s.hasTrace && (
-											<span title={t("tree.request.hasTrace")} className="size-1.5 rounded-full bg-emerald-500" />
-										)}
-									</span>
-									{s.usage?.totalTokens ? (
-										<span className="font-mono text-[10px] tabular-nums text-muted-foreground">
-											{formatTokens(s.usage.totalTokens)}
-										</span>
-									) : null}
-								</div>
-								<p className="truncate text-[11px] text-muted-foreground">{s.preview}</p>
-							</div>
-						</button>
-					))}
-				</div>
-			</section>
-		</div>
-	);
-}
-
-function UsageSummaryGrid({ usage }: { usage: NonNullable<SessionTreeNode["totalUsage"]> }) {
-	const { t } = useTranslation();
-	return (
-		<div className="grid grid-cols-2 gap-1.5 rounded-lg border bg-muted/20 p-2 font-mono text-[11px] tabular-nums">
-			<div>
-				<span className="text-muted-foreground">{t("tree.usage.input")}: </span>
-				<span>{formatTokens(usage.input)}</span>
-			</div>
-			<div>
-				<span className="text-muted-foreground">{t("tree.usage.output")}: </span>
-				<span>{formatTokens(usage.output)}</span>
-			</div>
-			<div>
-				<span className="text-muted-foreground">{t("tree.usage.cacheRead")}: </span>
-				<span>{formatTokens(usage.cacheRead)}</span>
-			</div>
-			<div>
-				<span className="text-muted-foreground">{t("tree.usage.cost")}: </span>
-				<span>{formatCurrency(usage.costTotal)}</span>
-			</div>
-		</div>
-	);
-}
-
-function TreeRequestTab({
-	sessionId,
-	node,
-	step,
-}: {
-	sessionId: string;
-	node: SessionTreeNode;
-	step?: SessionTreeStep;
-}) {
-	const { t } = useTranslation();
-	const getEntryTrace = useApp((s) => s.getEntryTrace);
-	const llmStep = step?.kind === "llm_call" ? step : [...node.steps].reverse().find((s) => s.kind === "llm_call");
-	const entryId = llmStep?.entryId;
-
-	const [state, setState] = useState<{ entryId?: string; trace: EntryTrace | null; loading: boolean }>({
-		trace: null,
-		loading: false,
-	});
-
-	useEffect(() => {
-		if (!entryId) {
-			setState({ entryId: undefined, trace: null, loading: false });
-			return;
-		}
-		let cancelled = false;
-		setState((prev) => ({
-			entryId,
-			trace: prev.entryId === entryId ? prev.trace : null,
-			loading: true,
-		}));
-		void getEntryTrace(sessionId, entryId).then((trace) => {
-			if (cancelled) return;
-			setState({ entryId, trace, loading: false });
-		});
-		return () => {
-			cancelled = true;
-		};
-	}, [getEntryTrace, sessionId, entryId]);
-
-	if (!llmStep) {
-		return (
-			<div className="rounded-lg border border-dashed bg-muted/20 p-3.5 text-muted-foreground">
-				{t("tree.request.noLlmCall")}
-			</div>
-		);
-	}
-
-	if (state.loading && !state.trace) {
-		return <div className="py-6 text-center text-muted-foreground">{t("common.loading")}</div>;
-	}
-
-	const trace = state.entryId === llmStep.entryId ? state.trace : null;
-	if (!trace) {
-		return (
-			<div className="space-y-3">
-				<div className="rounded-lg border border-dashed bg-muted/20 p-3.5 text-muted-foreground">
-					<p className="font-medium text-foreground">{t("tree.request.noTraceTitle")}</p>
-					<p className="mt-1 leading-relaxed">{t("tree.request.noTraceDescription")}</p>
-				</div>
-				<div className="space-y-1.5 rounded-lg border p-2.5 text-[11px]">
 					<div className="flex items-center justify-between gap-2">
-						<span className="text-muted-foreground">Entry ID</span>
-						<span className="truncate font-mono">{llmStep.entryId}</span>
+						<h3 className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+							{t("tree.stepKind.user")}
+						</h3>
+						<CopyButton text={userText} />
 					</div>
-					{llmStep.model && (
-						<div className="flex items-center justify-between gap-2">
-							<span className="text-muted-foreground">{t("tree.request.model")}</span>
-							<span className="truncate font-mono">{llmStep.model}</span>
-						</div>
-					)}
-					{llmStep.usage && (
-						<div className="flex items-center justify-between gap-2">
-							<span className="text-muted-foreground">{t("tree.request.tokens")}</span>
-							<span className="font-mono">{formatTokens(llmStep.usage.totalTokens)}</span>
-						</div>
-					)}
-				</div>
-			</div>
-		);
-	}
+					<div className="max-h-48 overflow-y-auto rounded-lg border bg-muted/20 p-2.5">
+						<p className="whitespace-pre-wrap break-words leading-relaxed text-foreground">{userText}</p>
+					</div>
+				</section>
+			)}
 
-	const newMessages = trace.contextMessages.filter((m) => m.isNew);
-	const totalChars = Math.max(1, trace.breakdown.totalChars);
-	const segments = [
-		{ key: "system", label: t("tree.request.systemPrompt"), chars: trace.breakdown.systemChars, color: "bg-sky-500" },
-		{ key: "tools", label: t("tree.request.tools"), chars: trace.breakdown.toolsChars, color: "bg-amber-500" },
-		{ key: "history", label: t("tree.request.history"), chars: trace.breakdown.historyChars, color: "bg-slate-400" },
-		{
-			key: "new",
-			label: t("tree.request.newMessages"),
-			chars: trace.breakdown.newMessagesChars,
-			color: "bg-emerald-500",
-		},
-	];
+			{(lastLlm || milestoneStep) && responseText !== undefined && (
+				<section className="space-y-1">
+					<div className="flex items-center justify-between gap-2">
+						<h3 className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+							{milestoneStep ? stepKindLabel(milestoneStep.kind, t) : t("tree.inspector.response")}
+						</h3>
+						<CopyButton text={responseText} />
+					</div>
+					<div className="max-h-48 overflow-y-auto rounded-lg border bg-muted/20 p-2.5">
+						<p className="whitespace-pre-wrap break-words leading-relaxed text-foreground">{responseText}</p>
+					</div>
+				</section>
+			)}
 
-	return (
-		<div className="space-y-3.5">
-			{/* Request status & model */}
-			<div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/20 px-2.5 py-2">
-				<div className="flex min-w-0 items-center gap-1.5">
-					{trace.status !== undefined && (
-						<span
-							className={cn(
-								"rounded px-1.5 py-0.5 font-mono text-[10px] font-medium",
-								trace.status >= 200 && trace.status < 300
-									? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-									: "bg-destructive/15 text-destructive",
-							)}
-						>
-							HTTP {trace.status}
-						</span>
-					)}
-					{(trace.provider || trace.model) && (
-						<span className="truncate font-mono text-[11px] text-foreground">
-							{trace.provider && trace.model ? `${trace.provider}/${trace.model}` : (trace.model ?? trace.provider)}
-						</span>
-					)}
-				</div>
-				<span className="font-mono text-[10px] tabular-nums text-muted-foreground">
-					{t("tree.request.chars", { count: trace.breakdown.totalChars })}
-				</span>
-			</div>
-
-			{trace.usage && <UsageSummaryGrid usage={trace.usage} />}
-
-			{/* Context size breakdown */}
-			<section className="space-y-1.5 rounded-lg border p-2.5">
-				<div className="flex items-center justify-between">
-					<h3 className="text-[11px] font-medium text-foreground">{t("tree.request.breakdown")}</h3>
-					<span className="font-mono text-[10px] tabular-nums text-muted-foreground">
-						{t("tree.request.chars", { count: trace.breakdown.totalChars })}
-					</span>
-				</div>
-				<div className="flex h-2 w-full overflow-hidden rounded-full bg-muted">
-					{segments.map((seg) =>
-						seg.chars > 0 ? (
-							<div
-								key={seg.key}
-								style={{ width: `${(seg.chars / totalChars) * 100}%` }}
-								className={seg.color}
-								title={`${seg.label}: ${formatNumber(seg.chars)}`}
-							/>
-						) : null,
-					)}
-				</div>
-				<div className="grid grid-cols-2 gap-x-2 gap-y-1 pt-0.5 text-[11px]">
-					{segments.map((seg) => (
-						<div key={seg.key} className="flex items-center justify-between gap-1">
-							<span className="flex items-center gap-1.5 truncate text-muted-foreground">
-								<span className={cn("size-2 shrink-0 rounded-full", seg.color)} />
-								<span className="truncate">{seg.label}</span>
+			{showTurnStats && (
+				<section className="space-y-1.5">
+					<div className="flex items-center justify-between gap-2">
+						<h3 className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+							{t("tree.inspector.turnStats")}
+						</h3>
+						{node.model && (
+							<span className="truncate rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+								{node.model}
 							</span>
-							<span className="shrink-0 font-mono text-[10px] tabular-nums">{formatNumber(seg.chars)}</span>
-						</div>
-					))}
-				</div>
-			</section>
-
-			{/* New messages added in this request */}
-			<TraceSection
-				title={t("tree.request.newSection", { count: newMessages.length })}
-				defaultOpen={newMessages.length > 0}
-			>
-				{newMessages.length === 0 ? (
-					<p className="text-muted-foreground">{t("tree.request.noNewMessages")}</p>
-				) : (
-					<div className="space-y-1.5">
-						{newMessages.map((msg) => (
-							<TraceMessageCard key={msg.index} message={msg} />
-						))}
-					</div>
-				)}
-			</TraceSection>
-
-			{/* System prompt */}
-			{trace.systemPrompt && (
-				<TraceSection
-					title={`${t("tree.request.systemPrompt")} (${formatNumber(trace.breakdown.systemChars)})`}
-					action={<CopyButton text={trace.systemPrompt} />}
-				>
-					<pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded border bg-muted/20 p-2 font-mono text-[11px] leading-relaxed">
-						{trace.systemPrompt}
-					</pre>
-				</TraceSection>
-			)}
-
-			{/* Tools */}
-			{trace.tools.length > 0 && (
-				<TraceSection
-					title={t("tree.request.toolsSection", {
-						count: trace.tools.length,
-						chars: formatNumber(trace.breakdown.toolsChars),
-					})}
-				>
-					<div className="space-y-1">
-						{trace.tools.map((tool) => (
-							<div key={tool.name} className="rounded border bg-muted/20 px-2 py-1.5">
-								<div className="flex items-center justify-between gap-2">
-									<span className="font-mono text-[11px] font-medium text-foreground">{tool.name}</span>
-									<span className="font-mono text-[10px] tabular-nums text-muted-foreground">
-										{t("tree.request.chars", { count: tool.schemaChars })}
-									</span>
-								</div>
-								{tool.description && (
-									<p className="mt-0.5 line-clamp-2 text-[11px] text-muted-foreground">{tool.description}</p>
-								)}
-							</div>
-						))}
-					</div>
-				</TraceSection>
-			)}
-
-			{/* Full context messages */}
-			<TraceSection title={t("tree.request.allMessagesSection", { count: trace.contextMessages.length })}>
-				<div className="space-y-1.5">
-					{trace.contextMessages.map((msg) => (
-						<TraceMessageCard key={msg.index} message={msg} />
-					))}
-				</div>
-			</TraceSection>
-
-			{/* Raw payload & headers */}
-			{(trace.payloadJson || trace.responseHeaders) && (
-				<TraceSection
-					title={t("tree.request.rawPayload")}
-					action={trace.payloadJson ? <CopyButton text={trace.payloadJson} /> : undefined}
-				>
-					<div className="space-y-2">
-						{trace.responseHeaders && (
-							<div className="rounded border bg-muted/20 p-2 font-mono text-[10px]">
-								<div className="mb-1 font-sans text-[11px] font-medium text-muted-foreground">
-									{t("tree.request.responseHeaders")}
-								</div>
-								{Object.entries(trace.responseHeaders).map(([k, v]) => (
-									<div key={k} className="flex gap-1.5 break-all">
-										<span className="text-muted-foreground">{k}:</span>
-										<span>{v}</span>
-									</div>
-								))}
-							</div>
-						)}
-						{trace.payloadTruncated && (
-							<p className="text-[11px] text-amber-600 dark:text-amber-400">{t("tree.request.truncated")}</p>
-						)}
-						{trace.payloadJson && (
-							<pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded border bg-muted/20 p-2 font-mono text-[10px] leading-relaxed">
-								{trace.payloadJson}
-							</pre>
 						)}
 					</div>
-				</TraceSection>
+					<UsageSummaryGrid
+						usage={node.totalUsage}
+						contextTokens={contextTokens}
+						contextDelta={contextDelta}
+						llmCallCount={node.llmCallCount}
+						toolCallCount={node.toolCallCount}
+					/>
+				</section>
 			)}
-		</div>
-	);
-}
 
-function TraceSection({
-	title,
-	defaultOpen = false,
-	action,
-	children,
-}: {
-	title: string;
-	defaultOpen?: boolean;
-	action?: ReactNode;
-	children: ReactNode;
-}) {
-	const [open, setOpen] = useState(defaultOpen);
-	return (
-		<section className="rounded-lg border">
-			<div className="flex items-center justify-between gap-1 px-2.5 py-1.5">
-				<button
-					type="button"
-					onClick={() => setOpen((v) => !v)}
-					className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[11px] font-medium text-foreground"
-				>
-					{open ? <ChevronDown className="size-3.5 shrink-0" /> : <ChevronRight className="size-3.5 shrink-0" />}
-					<span className="truncate">{title}</span>
-				</button>
-				{action}
-			</div>
-			{open && <div className="border-t p-2">{children}</div>}
-		</section>
-	);
-}
-
-function TraceMessageCard({ message }: { message: EntryTrace["contextMessages"][number] }) {
-	const { t } = useTranslation();
-	const [expanded, setExpanded] = useState(false);
-	const canExpand = Boolean(message.fullText && message.fullText.length > message.preview.length);
-	return (
-		<div className="rounded border bg-muted/20 p-2">
-			<div className="flex items-center justify-between gap-1.5">
-				<div className="flex items-center gap-1.5">
-					<span className="font-mono text-[10px] text-muted-foreground">#{message.index + 1}</span>
-					<span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground">
-						{message.role}
-					</span>
-					{message.isNew && (
-						<span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
-							{t("tree.request.newBadge")}
-						</span>
-					)}
-				</div>
-				<span className="font-mono text-[10px] tabular-nums text-muted-foreground">
-					{t("tree.request.chars", { count: message.chars })}
-				</span>
-			</div>
-			<p className="mt-1 whitespace-pre-wrap break-words text-[11px] leading-relaxed text-foreground/90">
-				{expanded ? (message.fullText ?? message.preview) : message.preview}
-			</p>
-			{canExpand && (
-				<button
-					type="button"
-					onClick={() => setExpanded((v) => !v)}
-					className="mt-1 text-[10px] text-primary hover:underline"
-				>
-					{expanded ? t("tree.request.showLess") : t("tree.request.showMore")}
-				</button>
+			{showSessionStats && pathStats && (
+				<section className="space-y-1.5">
+					<div className="flex items-center justify-between gap-2">
+						<h3 className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+							{t("tree.inspector.sessionStats")}
+						</h3>
+						{pathStats.turnCount > 0 && (
+							<span className="text-[11px] tabular-nums text-muted-foreground">
+								{t("tree.usage.turnsCount", { count: pathStats.turnCount })}
+							</span>
+						)}
+					</div>
+					<UsageSummaryGrid
+						usage={pathStats.usage}
+						llmCallCount={pathStats.llmCallCount}
+						toolCallCount={pathStats.toolCallCount}
+					/>
+				</section>
 			)}
 		</div>
 	);

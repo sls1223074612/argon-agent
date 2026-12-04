@@ -13,16 +13,16 @@
 	"scripts": {
 		"dev": "tsx watch --clear-screen=false src/main.ts",
 		"start": "tsx src/main.ts",
-		"typecheck": "tsc -p tsconfig.json && tsc -p vendor/codex-compact/tsconfig.json",
+		"typecheck": "tsc -p tsconfig.json && tsc -p vendor/codex-compact/tsconfig.json && tsc -p vendor/web-search/tsconfig.json",
 		"test": "vitest run --passWithNoTests"
 	},
 	"dependencies": {
 		"@anthropic-ai/sandbox-runtime": "0.0.83",
 		"@argon/shared": "*",
-		"@earendil-works/pi-ai": "1.7.0",
-		"@earendil-works/pi-coding-agent": "1.7.0",
-		"@earendil-works/pi-schema": "1.7.0",
-		"@earendil-works/pi-tui": "1.7.0",
+		"@earendil-works/pi-ai": "1.8.0",
+		"@earendil-works/pi-coding-agent": "1.8.0",
+		"@earendil-works/pi-schema": "1.8.0",
+		"@earendil-works/pi-tui": "1.8.0",
 		"@lydell/node-pty": "^1.2.0-beta.18",
 		"magpie-pi": "^0.3.4",
 		"playwright-core": "^1.65.1",
